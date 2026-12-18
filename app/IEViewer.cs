@@ -10,6 +10,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.IO.Pipes;
 using System.Net;
@@ -946,10 +947,11 @@ namespace IEViewer
         readonly string pendingUrl;
 
         readonly ToolStrip toolStrip;
-        readonly ToolStripButton btnBack, btnForward, btnRefresh, btnHome, btnGo, btnNewTab;
-        readonly ToolStripTextBox txtAddress;
+        readonly ToolStripButton btnBack, btnForward, btnRefresh, btnHome, btnNewTab;
+        readonly AddressBox txtAddress;
         readonly ToolStripDropDownButton ddFavorites, ddMenu;
         readonly TabControl tabs;
+        readonly TabBar tabBar;
         readonly StatusStrip statusStrip;
         readonly ToolStripStatusLabel lblStatus;
         readonly ContextMenuStrip tabMenu;
@@ -966,20 +968,20 @@ namespace IEViewer
 
             Text = Program.AppName;
             Font = new Font("Segoe UI", 9F);
+            BackColor = Theme.Toolbar;
             Size = new Size(1280, 820);
             StartPosition = FormStartPosition.CenterScreen;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
             catch (Exception) { }
 
-            Font symbolFont = new Font("Segoe UI Symbol", 10F);
+            ToolStripManager.Renderer = Theme.Renderer; // also styles the drop-down and right-click menus
 
-            btnBack = MakeButton("\u2190", "ย้อนกลับ (Alt+←)", symbolFont, delegate { if (CurrentTab != null) CurrentTab.Browser.GoBack(); });
-            btnForward = MakeButton("\u2192", "ไปข้างหน้า (Alt+→)", symbolFont, delegate { if (CurrentTab != null) CurrentTab.Browser.GoForward(); });
-            btnRefresh = MakeButton("\u21BB", "โหลดใหม่ (F5)", symbolFont, delegate { RefreshCurrent(); });
-            btnHome = MakeButton("\u2302", "หน้าแรก (รายการโปรดอันแรก)", symbolFont, delegate { if (CurrentTab != null) Navigate(CurrentTab, HomeUrl()); });
+            btnBack = new GlyphButton(Glyph.Back, "ย้อนกลับ (Alt+←)", delegate { if (CurrentTab != null) CurrentTab.Browser.GoBack(); });
+            btnForward = new GlyphButton(Glyph.Forward, "ไปข้างหน้า (Alt+→)", delegate { if (CurrentTab != null) CurrentTab.Browser.GoForward(); });
+            btnRefresh = new GlyphButton(Glyph.Reload, "โหลดใหม่ (F5)", delegate { RefreshCurrent(); });
+            btnHome = new GlyphButton(Glyph.Home, "หน้าแรก (รายการโปรดอันแรก)", delegate { if (CurrentTab != null) Navigate(CurrentTab, HomeUrl()); });
 
-            txtAddress = new ToolStripTextBox();
-            txtAddress.AutoSize = false;
+            txtAddress = new AddressBox("พิมพ์ที่อยู่กล้อง เช่น 192.168.1.108");
             txtAddress.ToolTipText = "พิมพ์ที่อยู่ของกล้อง เช่น 192.168.1.108 แล้วกด Enter";
             txtAddress.KeyDown += delegate(object s, KeyEventArgs e)
             {
@@ -991,35 +993,39 @@ namespace IEViewer
                 }
             };
 
-            btnGo = MakeButton("ไป", "ไปที่อยู่นี้", null, delegate { GoToAddress(); });
-
-            ddFavorites = new ToolStripDropDownButton("\u2605 รายการโปรด");
+            ddFavorites = new GlyphDropDownButton(Glyph.Star, "รายการโปรด");
             ddFavorites.DropDownOpening += delegate { BuildFavoritesMenu(); };
             ddFavorites.DropDownItems.Add("(กำลังโหลด)");
 
-            btnNewTab = MakeButton("+", "แท็บใหม่ (Ctrl+T)", symbolFont, delegate { NewBlankTab(); });
+            btnNewTab = new GlyphButton(Glyph.Plus, "แท็บใหม่ (Ctrl+T)", delegate { NewBlankTab(); });
 
-            ddMenu = new ToolStripDropDownButton("\u2630");
-            ddMenu.Font = symbolFont;
-            ddMenu.ShowDropDownArrow = false;
-            ddMenu.ToolTipText = "เมนู";
+            ddMenu = new GlyphDropDownButton(Glyph.Menu, "เมนู");
             BuildMainMenu();
 
             toolStrip = new ToolStrip();
+            toolStrip.Renderer = Theme.Renderer;
             toolStrip.GripStyle = ToolStripGripStyle.Hidden;
-            toolStrip.Padding = new Padding(4, 3, 4, 3);
+            toolStrip.Padding = new Padding(8, 6, 8, 6);
             toolStrip.CanOverflow = false;
             toolStrip.Items.AddRange(new ToolStripItem[] {
-                btnBack, btnForward, btnRefresh, btnHome, txtAddress, btnGo, ddFavorites, btnNewTab, ddMenu });
+                btnBack, btnForward, btnHome, txtAddress, btnRefresh, ddFavorites, btnNewTab, ddMenu });
 
-            tabs = new TabControl();
+            tabs = new TablessTabControl();
             tabs.Dock = DockStyle.Fill;
-            tabs.ShowToolTips = true;
-            tabs.Multiline = true; // many cameras: wrap tabs onto more rows instead of scroll arrows
             tabs.SelectedIndexChanged += delegate { UpdateChrome(); };
-            tabs.MouseUp += OnTabsMouseUp;
+
+            // Safari-style tab bar; wraps onto more rows when many cameras are open.
+            tabBar = new TabBar(tabs);
+            tabBar.CloseRequested += delegate(object s, TabBarEventArgs e) { CloseTab(e.Page as BrowserTab); };
+            tabBar.MenuRequested += delegate(object s, TabBarEventArgs e)
+            {
+                tabMenuTarget = e.Page as BrowserTab;
+                tabMenu.Show(tabBar, e.Location);
+            };
+            tabBar.NewTabRequested += delegate { NewBlankTab(); };
 
             tabMenu = new ContextMenuStrip();
+            tabMenu.Renderer = Theme.Renderer;
             tabMenu.Items.Add("โหลดใหม่", null, delegate { if (tabMenuTarget != null) tabMenuTarget.Browser.Refresh(); });
             tabMenu.Items.Add("ทำสำเนาแท็บ", null, delegate
             {
@@ -1033,26 +1039,19 @@ namespace IEViewer
             tabMenu.Items.Add("ปิดแท็บอื่นทั้งหมด", null, delegate { if (tabMenuTarget != null) CloseOtherTabs(tabMenuTarget); });
 
             statusStrip = new StatusStrip();
+            statusStrip.Renderer = Theme.Renderer;
+            statusStrip.SizingGrip = false;
+            statusStrip.Padding = new Padding(8, 0, 8, 0);
             lblStatus = new ToolStripStatusLabel();
             lblStatus.Spring = true;
             lblStatus.TextAlign = ContentAlignment.MiddleLeft;
             statusStrip.Items.Add(lblStatus);
 
-            // Fill control first, docked bars after it.
+            // Fill control first, docked bars after it (the last one added ends up outermost).
             Controls.Add(tabs);
+            Controls.Add(tabBar);
             Controls.Add(toolStrip);
             Controls.Add(statusStrip);
-        }
-
-        static ToolStripButton MakeButton(string text, string tip, Font font, EventHandler onClick)
-        {
-            ToolStripButton b = new ToolStripButton(text);
-            b.ToolTipText = tip;
-            b.DisplayStyle = ToolStripItemDisplayStyle.Text;
-            if (font != null)
-                b.Font = font;
-            b.Click += onClick;
-            return b;
         }
 
         void BuildMainMenu()
@@ -1129,6 +1128,9 @@ namespace IEViewer
                 LayoutAddressBox();
         }
 
+        const int AddressMaxWidth = 760;
+
+        // Address field fills the toolbar but, like Safari, stops growing on wide windows and stays centred.
         void LayoutAddressBox()
         {
             int used = 0;
@@ -1137,11 +1139,22 @@ namespace IEViewer
                 if (item != txtAddress && item.Available)
                     used += item.Width + item.Margin.Horizontal;
             }
-            int width = toolStrip.DisplayRectangle.Width - used - txtAddress.Margin.Horizontal - 8;
+            int side = AddressBox.PadX + 6; // room for the rounded field drawn around the text box
+            int width = toolStrip.DisplayRectangle.Width - used - side * 2 - 8;
+            int extra = 0;
+            if (width > AddressMaxWidth)
+            {
+                extra = (width - AddressMaxWidth) / 2;
+                width = AddressMaxWidth;
+            }
             if (width < 120)
                 width = 120;
+            Padding margin = new Padding(side + extra, 0, side + extra, 0);
+            if (txtAddress.Margin != margin)
+                txtAddress.Margin = margin;
             if (txtAddress.Width != width)
                 txtAddress.Size = new Size(width, txtAddress.Height);
+            toolStrip.Invalidate();
         }
 
         // ---------------- tabs ----------------
@@ -1326,26 +1339,6 @@ namespace IEViewer
         {
             if (fullScreen)
                 ToggleFullScreen();
-        }
-
-        void OnTabsMouseUp(object sender, MouseEventArgs e)
-        {
-            for (int i = 0; i < tabs.TabPages.Count; i++)
-            {
-                if (!tabs.GetTabRect(i).Contains(e.Location))
-                    continue;
-                BrowserTab tab = tabs.TabPages[i] as BrowserTab;
-                if (e.Button == MouseButtons.Middle)
-                {
-                    CloseTab(tab);
-                }
-                else if (e.Button == MouseButtons.Right)
-                {
-                    tabMenuTarget = tab;
-                    tabMenu.Show(tabs, e.Location);
-                }
-                return;
-            }
         }
 
         void Navigate(BrowserTab tab, string url)
@@ -1568,6 +1561,7 @@ namespace IEViewer
             {
                 stateBeforeFullScreen = WindowState;
                 toolStrip.Visible = false;
+                tabBar.Visible = false;
                 statusStrip.Visible = false;
                 FormBorderStyle = FormBorderStyle.None;
                 if (WindowState == FormWindowState.Maximized)
@@ -1580,6 +1574,7 @@ namespace IEViewer
                 FormBorderStyle = FormBorderStyle.Sizable;
                 WindowState = stateBeforeFullScreen;
                 toolStrip.Visible = true;
+                tabBar.Visible = true;
                 statusStrip.Visible = true;
                 fullScreen = false;
             }
@@ -1725,6 +1720,676 @@ namespace IEViewer
 
                 return f.ShowDialog(owner) == DialogResult.OK ? box.Text : null;
             }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Safari-like look: colours, toolbar/menu renderer, drawn icons, address field and tab bar
+    // ------------------------------------------------------------------------------------------
+    static class Theme
+    {
+        public static readonly Color Toolbar = Color.FromArgb(246, 246, 246);
+        public static readonly Color TabBar = Color.FromArgb(227, 227, 229);
+        public static readonly Color TabHover = Color.FromArgb(214, 214, 217);
+        public static readonly Color TabActive = Color.FromArgb(251, 251, 251);
+        public static readonly Color TabSeparator = Color.FromArgb(196, 196, 200);
+        public static readonly Color Hairline = Color.FromArgb(206, 206, 209);
+        public static readonly Color Field = Color.FromArgb(229, 229, 232);
+        public static readonly Color FieldFocused = Color.White;
+        public static readonly Color Accent = Color.FromArgb(0, 122, 255);
+        public static readonly Color Ink = Color.FromArgb(29, 29, 31);
+        public static readonly Color InkSecondary = Color.FromArgb(110, 110, 115);
+        public static readonly Color Icon = Color.FromArgb(70, 70, 74);
+        public static readonly Color IconDisabled = Color.FromArgb(192, 192, 196);
+        public static readonly Color ButtonHover = Color.FromArgb(226, 226, 229);
+        public static readonly Color ButtonPressed = Color.FromArgb(210, 210, 214);
+        public static readonly Color Menu = Color.FromArgb(252, 252, 252);
+        public static readonly Color MenuBorder = Color.FromArgb(198, 198, 202);
+        public static readonly Color MenuSeparator = Color.FromArgb(225, 225, 228);
+
+        public static readonly ToolStripRenderer Renderer = new SafariRenderer();
+
+        public static GraphicsPath RoundRect(RectangleF r, float radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = Math.Min(radius * 2, Math.Min(r.Width, r.Height));
+            if (d < 1f)
+            {
+                p.AddRectangle(r);
+                return p;
+            }
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        public static void FillRound(Graphics g, Color color, RectangleF r, float radius)
+        {
+            SmoothingMode old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath p = RoundRect(r, radius))
+            using (SolidBrush b = new SolidBrush(color))
+                g.FillPath(b, p);
+            g.SmoothingMode = old;
+        }
+
+        public static void DrawRound(Graphics g, Color color, RectangleF r, float radius)
+        {
+            SmoothingMode old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath p = RoundRect(r, radius))
+            using (Pen pen = new Pen(color))
+                g.DrawPath(pen, p);
+            g.SmoothingMode = old;
+        }
+    }
+
+    enum Glyph { Back, Forward, Reload, Home, Plus, Star, Menu, Close }
+
+    // Line icons drawn with GDI+ (in a 16x16 design box), so they stay crisp without image files.
+    static class Glyphs
+    {
+        public static void Draw(Graphics g, Glyph glyph, Rectangle bounds, Color color, float size)
+        {
+            GraphicsState state = g.Save();
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TranslateTransform(bounds.X + (bounds.Width - size) / 2f, bounds.Y + (bounds.Height - size) / 2f);
+            g.ScaleTransform(size / 16f, size / 16f);
+            using (Pen pen = new Pen(color, 1.6f))
+            using (SolidBrush brush = new SolidBrush(color))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                switch (glyph)
+                {
+                    case Glyph.Back:
+                        g.DrawLines(pen, new PointF[] { new PointF(10.5f, 2.5f), new PointF(5f, 8f), new PointF(10.5f, 13.5f) });
+                        break;
+                    case Glyph.Forward:
+                        g.DrawLines(pen, new PointF[] { new PointF(5.5f, 2.5f), new PointF(11f, 8f), new PointF(5.5f, 13.5f) });
+                        break;
+                    case Glyph.Reload:
+                    {
+                        g.DrawArc(pen, new RectangleF(2.5f, 2.5f, 11f, 11f), -45f, 300f);
+                        // arrow head where the arc ends (255 degrees), pointing clockwise
+                        double a = 255 * Math.PI / 180;
+                        float ex = 8f + 5.5f * (float)Math.Cos(a), ey = 8f + 5.5f * (float)Math.Sin(a);
+                        float tx = -(float)Math.Sin(a), ty = (float)Math.Cos(a);
+                        float nx = -ty, ny = tx;
+                        g.FillPolygon(brush, new PointF[] {
+                            new PointF(ex + tx * 2.8f, ey + ty * 2.8f),
+                            new PointF(ex - tx * 0.8f + nx * 2.6f, ey - ty * 0.8f + ny * 2.6f),
+                            new PointF(ex - tx * 0.8f - nx * 2.6f, ey - ty * 0.8f - ny * 2.6f) });
+                        break;
+                    }
+                    case Glyph.Home:
+                        g.DrawLines(pen, new PointF[] { new PointF(1.8f, 8.2f), new PointF(8f, 2.6f), new PointF(14.2f, 8.2f) });
+                        g.DrawLines(pen, new PointF[] { new PointF(3.8f, 6.8f), new PointF(3.8f, 13.5f), new PointF(12.2f, 13.5f), new PointF(12.2f, 6.8f) });
+                        g.DrawLines(pen, new PointF[] { new PointF(6.6f, 13.5f), new PointF(6.6f, 10f), new PointF(9.4f, 10f), new PointF(9.4f, 13.5f) });
+                        break;
+                    case Glyph.Plus:
+                        g.DrawLine(pen, 8f, 2.5f, 8f, 13.5f);
+                        g.DrawLine(pen, 2.5f, 8f, 13.5f, 8f);
+                        break;
+                    case Glyph.Star:
+                    {
+                        PointF[] pts = new PointF[10];
+                        for (int i = 0; i < 10; i++)
+                        {
+                            double ang = (-90 + i * 36) * Math.PI / 180;
+                            float r = i % 2 == 0 ? 6.8f : 2.9f;
+                            pts[i] = new PointF(8f + r * (float)Math.Cos(ang), 8.6f + r * (float)Math.Sin(ang));
+                        }
+                        g.DrawPolygon(pen, pts);
+                        break;
+                    }
+                    case Glyph.Menu:
+                        g.DrawLine(pen, 2.5f, 4f, 13.5f, 4f);
+                        g.DrawLine(pen, 2.5f, 8f, 13.5f, 8f);
+                        g.DrawLine(pen, 2.5f, 12f, 13.5f, 12f);
+                        break;
+                    case Glyph.Close:
+                        g.DrawLine(pen, 4.5f, 4.5f, 11.5f, 11.5f);
+                        g.DrawLine(pen, 11.5f, 4.5f, 4.5f, 11.5f);
+                        break;
+                }
+            }
+            g.Restore(state);
+        }
+    }
+
+    class GlyphButton : ToolStripButton
+    {
+        readonly Glyph glyph;
+
+        public GlyphButton(Glyph glyph, string tip, EventHandler onClick)
+        {
+            this.glyph = glyph;
+            DisplayStyle = ToolStripItemDisplayStyle.None;
+            AutoSize = false;
+            Size = new Size(34, 30);
+            Margin = new Padding(1, 0, 1, 0);
+            ToolTipText = tip;
+            AccessibleName = tip;
+            if (onClick != null)
+                Click += onClick;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Glyphs.Draw(e.Graphics, glyph, new Rectangle(Point.Empty, Size), Enabled ? Theme.Icon : Theme.IconDisabled, 16f);
+        }
+    }
+
+    class GlyphDropDownButton : ToolStripDropDownButton
+    {
+        readonly Glyph glyph;
+
+        public GlyphDropDownButton(Glyph glyph, string tip)
+        {
+            this.glyph = glyph;
+            DisplayStyle = ToolStripItemDisplayStyle.None;
+            ShowDropDownArrow = false;
+            AutoSize = false;
+            Size = new Size(34, 30);
+            Margin = new Padding(1, 0, 1, 0);
+            ToolTipText = tip;
+            AccessibleName = tip;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Glyphs.Draw(e.Graphics, glyph, new Rectangle(Point.Empty, Size), Enabled ? Theme.Icon : Theme.IconDisabled, 16f);
+        }
+    }
+
+    // Borderless text box; the toolbar renderer draws the rounded "pill" (and focus ring) around it.
+    class AddressBox : ToolStripTextBox
+    {
+        public const int PillHeight = 30;
+        public const int PadX = 12;
+        const int EM_SETCUEBANNER = 0x1501;
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+
+        readonly string cue;
+        bool selectAllOnMouseUp;
+
+        public AddressBox(string cue)
+        {
+            this.cue = cue;
+            AutoSize = false;
+            BorderStyle = BorderStyle.None;
+            Font = new Font("Segoe UI", 10F);
+            Margin = new Padding(PadX + 6, 0, PadX + 6, 0);
+            TextBox.BackColor = Theme.Field;
+            TextBox.ForeColor = Theme.Ink;
+            TextBox.HandleCreated += delegate { SetCue(); };
+            TextBox.GotFocus += delegate
+            {
+                // like Safari: a click into the field selects the whole address
+                selectAllOnMouseUp = Control.MouseButtons != MouseButtons.None;
+                FocusChanged(true);
+            };
+            TextBox.LostFocus += delegate
+            {
+                selectAllOnMouseUp = false;
+                FocusChanged(false);
+            };
+            TextBox.MouseUp += delegate
+            {
+                if (selectAllOnMouseUp && TextBox.SelectionLength == 0)
+                    TextBox.SelectAll();
+                selectAllOnMouseUp = false;
+            };
+        }
+
+        public Rectangle PillBounds
+        {
+            get
+            {
+                Rectangle b = Bounds;
+                return new Rectangle(b.X - PadX, b.Y + (b.Height - PillHeight) / 2, b.Width + PadX * 2, PillHeight);
+            }
+        }
+
+        void SetCue()
+        {
+            try { SendMessage(TextBox.Handle, EM_SETCUEBANNER, (IntPtr)1, cue); }
+            catch (Exception) { }
+        }
+
+        void FocusChanged(bool focused)
+        {
+            TextBox.BackColor = focused ? Theme.FieldFocused : Theme.Field;
+            if (Owner != null)
+                Owner.Invalidate();
+        }
+    }
+
+    class SafariRenderer : ToolStripProfessionalRenderer
+    {
+        public SafariRenderer()
+        {
+            RoundedEdges = false;
+        }
+
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            bool menu = e.ToolStrip is ToolStripDropDown;
+            using (SolidBrush b = new SolidBrush(menu ? Theme.Menu : Theme.Toolbar))
+                g.FillRectangle(b, e.AffectedBounds);
+            if (menu)
+                return;
+
+            foreach (ToolStripItem item in e.ToolStrip.Items)
+            {
+                AddressBox box = item as AddressBox;
+                if (box == null || !box.Available)
+                    continue;
+                Rectangle r = box.PillBounds;
+                if (box.Focused)
+                {
+                    Theme.FillRound(g, Color.FromArgb(110, Theme.Accent), RectangleF.Inflate(r, 3f, 3f), 11f);
+                    Theme.FillRound(g, Theme.FieldFocused, r, 8f);
+                }
+                else
+                {
+                    Theme.FillRound(g, Theme.Field, r, 8f);
+                }
+            }
+        }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            ToolStrip ts = e.ToolStrip;
+            if (ts is ToolStripDropDown)
+            {
+                using (Pen p = new Pen(Theme.MenuBorder))
+                    e.Graphics.DrawRectangle(p, 0, 0, ts.Width - 1, ts.Height - 1);
+            }
+            else if (ts is StatusStrip)
+            {
+                using (Pen p = new Pen(Theme.Hairline))
+                    e.Graphics.DrawLine(p, 0, 0, ts.Width, 0);
+            }
+            // main toolbar: no border, the tab bar below it draws the dividing line
+        }
+
+        static void DrawButtonState(Graphics g, ToolStripItem item, bool pressed)
+        {
+            if (!item.Enabled || (!pressed && !item.Selected))
+                return;
+            Rectangle r = new Rectangle(Point.Empty, item.Size);
+            r.Inflate(-1, -1);
+            Theme.FillRound(g, pressed ? Theme.ButtonPressed : Theme.ButtonHover, r, 7f);
+        }
+
+        protected override void OnRenderButtonBackground(ToolStripItemRenderEventArgs e)
+        {
+            ToolStripButton b = e.Item as ToolStripButton;
+            DrawButtonState(e.Graphics, e.Item, b != null && (b.Pressed || b.Checked));
+        }
+
+        protected override void OnRenderDropDownButtonBackground(ToolStripItemRenderEventArgs e)
+        {
+            DrawButtonState(e.Graphics, e.Item, e.Item.Pressed);
+        }
+
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            ToolStripItem item = e.Item;
+            if (!item.IsOnDropDown)
+            {
+                DrawButtonState(e.Graphics, item, item.Pressed);
+                return;
+            }
+            if (item.Selected && item.Enabled)
+                Theme.FillRound(e.Graphics, Theme.Accent, new Rectangle(4, 1, item.Width - 8, item.Height - 2), 5f);
+        }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            ToolStripItem item = e.Item;
+            ToolStripMenuItem mi = item as ToolStripMenuItem;
+            bool highlighted = item.IsOnDropDown && item.Selected && item.Enabled && mi != null;
+            if (!item.Enabled)
+                e.TextColor = Theme.IconDisabled;
+            else if (highlighted)
+                e.TextColor = Color.White;
+            else if (mi != null && mi.ShortcutKeyDisplayString != null && e.Text == mi.ShortcutKeyDisplayString)
+                e.TextColor = Theme.InkSecondary;
+            else if (item.Owner is StatusStrip)
+                e.TextColor = Theme.InkSecondary;
+            else
+                e.TextColor = Theme.Ink;
+            base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            ToolStripItem item = e.Item;
+            e.ArrowColor = item != null && item.IsOnDropDown && item.Selected && item.Enabled ? Color.White : Theme.InkSecondary;
+            base.OnRenderArrow(e);
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            ToolStripItem item = e.Item;
+            using (Pen p = new Pen(Theme.MenuSeparator))
+            {
+                if (e.Vertical)
+                {
+                    int x = item.Width / 2;
+                    e.Graphics.DrawLine(p, x, 6, x, item.Height - 6);
+                }
+                else
+                {
+                    int y = item.Height / 2;
+                    e.Graphics.DrawLine(p, 10, y, item.Width - 10, y);
+                }
+            }
+        }
+
+        protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
+
+        protected override void OnRenderStatusStripSizingGrip(ToolStripRenderEventArgs e) { }
+    }
+
+    // TabControl without its own tab headers: it still owns the pages and the selection,
+    // the TabBar below draws the tabs.
+    class TablessTabControl : TabControl
+    {
+        const int TCM_ADJUSTRECT = 0x1328;
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == TCM_ADJUSTRECT && !DesignMode)
+            {
+                m.Result = (IntPtr)1; // page area = whole control
+                return;
+            }
+            base.WndProc(ref m);
+        }
+    }
+
+    class TabBarEventArgs : EventArgs
+    {
+        public TabPage Page;
+        public Point Location;
+    }
+
+    // Safari-style tab bar: equal-width rounded tabs, close button on hover, wraps onto more rows
+    // when there are many cameras.
+    class TabBar : Control
+    {
+        const int RowHeight = 32, PadX = 8, PadY = 4, MinTabWidth = 130, CloseSize = 18;
+
+        readonly TabControl tabs;
+        readonly ToolTip tip = new ToolTip();
+        int hover = -1, pressedClose = -1;
+        bool hoverClose;
+        string tipText;
+
+        public event EventHandler<TabBarEventArgs> CloseRequested;
+        public event EventHandler<TabBarEventArgs> MenuRequested;
+        public event EventHandler NewTabRequested;
+
+        public TabBar(TabControl tabs)
+        {
+            this.tabs = tabs;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.Selectable, false);
+            Dock = DockStyle.Top;
+            Font = new Font("Segoe UI", 9F);
+            Height = DesiredHeight(1);
+
+            // The page collection is only up to date after these events, so the layout is redone later.
+            tabs.ControlAdded += delegate(object s, ControlEventArgs e) { e.Control.TextChanged += OnPageChanged; QueueSync(); };
+            tabs.ControlRemoved += delegate(object s, ControlEventArgs e) { e.Control.TextChanged -= OnPageChanged; QueueSync(); };
+            tabs.SelectedIndexChanged += delegate { Invalidate(); };
+        }
+
+        static int DesiredHeight(int rows)
+        {
+            return PadY * 2 + rows * RowHeight;
+        }
+
+        void OnPageChanged(object sender, EventArgs e)
+        {
+            Invalidate();
+        }
+
+        void QueueSync()
+        {
+            if (IsHandleCreated)
+                BeginInvoke(new Action(SyncHeight));
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            SyncHeight();
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            SyncHeight();
+        }
+
+        void SyncHeight()
+        {
+            if (IsDisposed)
+                return;
+            int rows;
+            ComputeRects(out rows);
+            int h = DesiredHeight(rows);
+            if (Height != h)
+                Height = h;
+            Invalidate();
+        }
+
+        List<Rectangle> ComputeRects(out int rows)
+        {
+            int n = tabs.TabCount;
+            List<Rectangle> list = new List<Rectangle>(n);
+            int avail = Math.Max(1, Width - PadX * 2);
+            int perRow = Math.Max(1, avail / MinTabWidth);
+            rows = Math.Max(1, (n + perRow - 1) / perRow);
+            int cols = Math.Max(1, Math.Min(n, perRow));
+            for (int i = 0; i < n; i++)
+            {
+                int row = i / perRow, col = i % perRow;
+                int x0 = PadX + avail * col / cols;
+                int x1 = PadX + avail * (col + 1) / cols;
+                list.Add(new Rectangle(x0, PadY + row * RowHeight, x1 - x0, RowHeight));
+            }
+            return list;
+        }
+
+        static Rectangle Body(Rectangle slot)
+        {
+            return Rectangle.Inflate(slot, -2, -2);
+        }
+
+        static Rectangle CloseRect(Rectangle slot)
+        {
+            Rectangle b = Body(slot);
+            return new Rectangle(b.X + 6, b.Y + (b.Height - CloseSize) / 2, CloseSize, CloseSize);
+        }
+
+        int HitTest(Point p, out bool onClose)
+        {
+            onClose = false;
+            int rows;
+            List<Rectangle> rs = ComputeRects(out rows);
+            for (int i = 0; i < rs.Count; i++)
+            {
+                if (rs[i].Contains(p))
+                {
+                    onClose = CloseRect(rs[i]).Contains(p);
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Theme.TabBar);
+            using (Pen line = new Pen(Theme.Hairline))
+            {
+                g.DrawLine(line, 0, 0, Width, 0);
+                g.DrawLine(line, 0, Height - 1, Width, Height - 1);
+            }
+
+            int rows;
+            List<Rectangle> rs = ComputeRects(out rows);
+            int sel = tabs.SelectedIndex;
+            TextFormatFlags flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter
+                | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+
+            for (int i = 0; i < rs.Count; i++)
+            {
+                Rectangle slot = rs[i];
+                Rectangle body = Body(slot);
+                bool selected = i == sel, hovered = i == hover;
+
+                if (selected)
+                {
+                    Theme.FillRound(g, Color.FromArgb(22, 0, 0, 0), new RectangleF(body.X, body.Y + 1, body.Width, body.Height), 7f);
+                    Theme.FillRound(g, Theme.TabActive, body, 7f);
+                    Theme.DrawRound(g, Color.FromArgb(60, 0, 0, 0), new RectangleF(body.X + 0.5f, body.Y + 0.5f, body.Width - 1, body.Height - 1), 7f);
+                }
+                else if (hovered)
+                {
+                    Theme.FillRound(g, Theme.TabHover, body, 7f);
+                }
+
+                // thin divider to the next tab in the same row (hidden next to highlighted tabs)
+                if (i + 1 < rs.Count && rs[i + 1].Y == slot.Y && !selected && !hovered && i + 1 != sel && i + 1 != hover)
+                {
+                    using (Pen p = new Pen(Theme.TabSeparator))
+                        g.DrawLine(p, slot.Right, slot.Y + 9, slot.Right, slot.Bottom - 9);
+                }
+
+                bool showClose = hovered || selected;
+                if (showClose)
+                {
+                    Rectangle c = CloseRect(slot);
+                    if (hovered && hoverClose)
+                        Theme.FillRound(g, selected ? Theme.ButtonHover : Theme.ButtonPressed, c, 4f);
+                    Glyphs.Draw(g, Glyph.Close, c, Theme.InkSecondary, 12f);
+                }
+
+                int inset = CloseSize + 10;
+                Rectangle text = body.Width > inset * 2 + 24
+                    ? Rectangle.FromLTRB(body.X + inset, body.Y, body.Right - inset, body.Bottom)
+                    : Rectangle.Inflate(body, -4, 0);
+                TextRenderer.DrawText(g, tabs.TabPages[i].Text, Font, text, selected ? Theme.Ink : Theme.InkSecondary, flags);
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            bool onClose;
+            int i = HitTest(e.Location, out onClose);
+            if (i != hover || onClose != hoverClose)
+            {
+                hover = i;
+                hoverClose = onClose;
+                Invalidate();
+            }
+            string t = null;
+            if (i >= 0)
+            {
+                TabPage page = tabs.TabPages[i];
+                t = onClose ? "ปิดแท็บ (Ctrl+W)" : (string.IsNullOrEmpty(page.ToolTipText) ? page.Text : page.ToolTipText);
+            }
+            if (t != tipText)
+            {
+                tipText = t;
+                tip.SetToolTip(this, t);
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (hover != -1)
+            {
+                hover = -1;
+                hoverClose = false;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            pressedClose = -1;
+            if (e.Button != MouseButtons.Left)
+                return;
+            bool onClose;
+            int i = HitTest(e.Location, out onClose);
+            if (i < 0)
+                return;
+            if (onClose)
+                pressedClose = i;
+            else if (tabs.SelectedIndex != i)
+                tabs.SelectedIndex = i;
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            bool onClose;
+            int i = HitTest(e.Location, out onClose);
+            int pressed = pressedClose;
+            pressedClose = -1;
+            if (i < 0)
+                return;
+            TabBarEventArgs args = new TabBarEventArgs();
+            args.Page = tabs.TabPages[i];
+            args.Location = e.Location;
+            if ((e.Button == MouseButtons.Left && onClose && pressed == i) || e.Button == MouseButtons.Middle)
+            {
+                hover = -1;
+                if (CloseRequested != null)
+                    CloseRequested(this, args);
+            }
+            else if (e.Button == MouseButtons.Right)
+            {
+                if (MenuRequested != null)
+                    MenuRequested(this, args);
+            }
+        }
+
+        protected override void OnMouseDoubleClick(MouseEventArgs e)
+        {
+            base.OnMouseDoubleClick(e);
+            bool onClose;
+            if (e.Button == MouseButtons.Left && HitTest(e.Location, out onClose) < 0 && NewTabRequested != null)
+                NewTabRequested(this, EventArgs.Empty);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                tip.Dispose();
+            base.Dispose(disposing);
         }
     }
 }
