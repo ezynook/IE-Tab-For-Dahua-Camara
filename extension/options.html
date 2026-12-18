@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <title>ตั้งค่า Open in IE Viewer</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="card wide">
+    <h1>ตั้งค่า Open in IE Viewer</h1>
+
+    <h2>เว็บที่ให้เปิดด้วย IE Viewer อัตโนมัติ</h2>
+    <p>ใส่บรรทัดละ 1 รายการ เมื่อเข้าเว็บที่ตรงกับรายการนี้ใน Chrome/Edge จะส่งไปเปิดใน IE Viewer ทันที</p>
+    <textarea id="rules" rows="10" spellcheck="false"></textarea>
+    <div class="buttons">
+      <button class="btn primary" id="save">บันทึก</button>
+      <span id="status"></span>
+    </div>
+
+    <div class="hint">
+      <p><b>ตัวอย่าง</b></p>
+      <pre># กล้องตัวเดียว
+192.168.1.108
+
+# กล้องทุกตัวในวง 192.168.1.x
+192.168.1.*
+
+# ระบุพอร์ต
+192.168.1.200:8080
+
+# ระบุเป็น URL (ขึ้นต้นด้วย)
+http://nvr.company.local/</pre>
+    </div>
+
+    <h2>วิธีใช้แบบไม่ตั้งอัตโนมัติ</h2>
+    <ul>
+      <li>กดไอคอน extension บนแถบเครื่องมือ เพื่อเปิดหน้าปัจจุบันด้วย IE Viewer</li>
+      <li>คลิกขวาที่หน้าเว็บหรือที่ลิงก์ แล้วเลือก “เปิด…ด้วย IE Viewer”</li>
+    </ul>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>

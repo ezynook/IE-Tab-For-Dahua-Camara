@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <title>เปิดด้วย IE Viewer</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="card">
+    <h1>กำลังเปิดด้วย IE Viewer…</h1>
+    <p class="url" id="url"></p>
+
+    <div class="buttons">
+      <a class="btn primary" id="retry" href="#">เปิดด้วย IE Viewer อีกครั้ง</a>
+      <button class="btn" id="back">ย้อนกลับ</button>
+      <button class="btn" id="stay">เปิดต่อในเบราว์เซอร์นี้</button>
+    </div>
+
+    <div class="hint">
+      <p><b>ถ้าไม่มีอะไรเกิดขึ้น</b></p>
+      <ul>
+        <li>ตรวจว่าติดตั้งโปรแกรม IE Viewer แล้ว (รัน <code>install.bat</code> และเปิดโปรแกรมอย่างน้อย 1 ครั้ง)</li>
+        <li>ถ้าเบราว์เซอร์ถามว่า “เปิด IE Viewer ไหม” ให้ติ๊ก <b>Always allow</b> แล้วกด <b>Open</b></li>
+        <li>กดปุ่ม “เปิดด้วย IE Viewer อีกครั้ง” ด้านบน</li>
+      </ul>
+    </div>
+  </main>
+  <script src="launch.js"></script>
+</body>
+</html>
