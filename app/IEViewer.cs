@@ -23,8 +23,8 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("IE Viewer")]
 [assembly: System.Reflection.AssemblyProduct("IE Viewer")]
 [assembly: System.Reflection.AssemblyDescription("Browser using the Internet Explorer 11 engine for legacy ActiveX web pages")]
-[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.0.0")]
 
 namespace IEViewer
 {
@@ -55,13 +55,14 @@ namespace IEViewer
                 return 0;
             }
 
-            string url = args.Length > 0 ? Setup.NormalizeIncoming(string.Join(" ", args)) : "";
+            bool newWindow = false;
+            string url = args.Length > 0 ? Setup.ParseIncoming(string.Join(" ", args), out newWindow) : "";
 
             bool createdNew;
             using (Mutex mutex = new Mutex(true, "Local\\IEViewer_SingleInstance", out createdNew))
             {
                 // Already running: hand the URL to the existing window and quit.
-                if (!createdNew && SendToRunningInstance(url))
+                if (!createdNew && SendToRunningInstance((newWindow && url.Length > 0 ? Setup.NewWindowPrefix : "") + url))
                     return 0;
 
                 Setup.Register();
@@ -72,7 +73,7 @@ namespace IEViewer
                     MessageBox.Show("เกิดข้อผิดพลาด: " + e.Exception.Message, AppName,
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 };
-                WindowManager.Run(url, createdNew);
+                WindowManager.Run(url, newWindow, createdNew);
             }
             return 0;
         }
@@ -259,10 +260,20 @@ namespace IEViewer
             return "http://" + s;
         }
 
-        // URL coming from outside (command line / ieview: link from Chrome or Edge).
-        // Only http and https are accepted, so a web page cannot use ieview: to open local files.
+        // "ieview:window:<url>" = open the page in a new window (sent by the Chrome/Edge extension).
+        internal const string NewWindowPrefix = "window:";
+
         internal static string NormalizeIncoming(string s)
         {
+            bool newWindow;
+            return ParseIncoming(s, out newWindow);
+        }
+
+        // URL coming from outside (command line / ieview: link from Chrome or Edge).
+        // Only http and https are accepted, so a web page cannot use ieview: to open local files.
+        internal static string ParseIncoming(string s, out bool newWindow)
+        {
+            newWindow = false;
             s = (s ?? "").Trim().Trim('"').Trim();
             if (s.StartsWith(Program.Protocol + ":", StringComparison.OrdinalIgnoreCase))
             {
@@ -273,6 +284,16 @@ namespace IEViewer
                     catch (Exception) { }
                 }
                 s = s.TrimStart('/');
+            }
+            if (s.StartsWith(NewWindowPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                newWindow = true;
+                s = s.Substring(NewWindowPrefix.Length).TrimStart('/');
+                if (s.IndexOf("://", StringComparison.Ordinal) < 0)
+                {
+                    try { s = Uri.UnescapeDataString(s); }
+                    catch (Exception) { }
+                }
             }
             s = NormalizeAddress(s);
             Uri u;
@@ -498,13 +519,23 @@ namespace IEViewer
         static SynchronizationContext ui;
         static bool sessionFinal; // session already saved for an app / Windows shutdown
 
-        internal static void Run(string startUrl, bool isPrimaryInstance)
+        internal static void Run(string startUrl, bool newWindow, bool isPrimaryInstance)
         {
             context = new ApplicationContext();
 
             List<SavedWindow> saved = Session.Load();
             for (int i = 0; i < saved.Count; i++)
-                Open(saved[i].Urls, saved[i], null, i == 0 ? startUrl : "");
+                Open(saved[i].Urls, saved[i], null, i == 0 && !newWindow ? startUrl : "");
+            if (newWindow && startUrl.Length > 0 && windows.Count > 0)
+            {
+                MainForm owner;
+                if (FindTab(startUrl, out owner) == null)
+                {
+                    List<string> one = new List<string>();
+                    one.Add(startUrl);
+                    Open(one, null, windows[windows.Count - 1], "");
+                }
+            }
             if (windows.Count == 0)
             {
                 List<string> first = new List<string>();
@@ -728,13 +759,39 @@ namespace IEViewer
             }
         }
 
-        static void OpenFromOutside(string url)
+        static void OpenFromOutside(string text)
         {
             MainForm target = lastActive;
             if (target == null || target.IsDisposed)
                 target = windows.Count > 0 ? windows[0] : null;
-            if (target != null)
+            if (target == null)
+                return;
+
+            bool newWindow;
+            string url = Setup.ParseIncoming(text, out newWindow);
+            if (!newWindow || url.Length == 0)
+            {
                 target.OpenFromOutside(url);
+                return;
+            }
+
+            // One window per camera: switch to the camera if it is already open, else give it a new window.
+            MainForm owner;
+            BrowserTab existing = FindTab(url, out owner);
+            if (existing != null)
+            {
+                owner.ShowTab(existing);
+                return;
+            }
+            if (target.IsEmptyWindow)
+            {
+                target.OpenFromOutside(url);
+                return;
+            }
+            List<string> one = new List<string>();
+            one.Add(url);
+            MainForm f = Open(one, null, target, "");
+            f.Activate();
         }
     }
 
@@ -852,12 +909,30 @@ namespace IEViewer
             Controls.Add(Browser);
         }
 
+        // Last address this program asked the tab to open. Browser.Url only changes once the page
+        // starts loading, so this is what tells a tab that is still connecting to a camera from an empty one.
+        public string RequestedUrl;
+
         public bool IsBlank
         {
             get
             {
                 Uri u = Browser.Url;
-                return u == null || u.ToString() == "about:blank";
+                return (u == null || u.ToString() == "about:blank")
+                    && (string.IsNullOrEmpty(RequestedUrl) || RequestedUrl == "about:blank");
+            }
+        }
+
+        // Address shown in the tab, or the one it is still loading.
+        public Uri EffectiveUrl
+        {
+            get
+            {
+                Uri u = Browser.Url;
+                if (u != null && u.ToString() != "about:blank")
+                    return u;
+                Uri r;
+                return !string.IsNullOrEmpty(RequestedUrl) && Uri.TryCreate(RequestedUrl, UriKind.Absolute, out r) ? r : u;
             }
         }
     }
@@ -1031,8 +1106,8 @@ namespace IEViewer
             foreach (TabPage page in tabs.TabPages)
             {
                 BrowserTab tab = page as BrowserTab;
-                if (tab != null && !tab.IsBlank && Favorites.DeviceKey(tab.Browser.Url).Length > 0)
-                    w.Urls.Add(tab.Browser.Url.ToString());
+                if (tab != null && !tab.IsBlank && Favorites.DeviceKey(tab.EffectiveUrl).Length > 0)
+                    w.Urls.Add(tab.EffectiveUrl.ToString());
             }
             w.Maximized = fullScreen || WindowState == FormWindowState.Maximized;
             w.Bounds = WindowState == FormWindowState.Normal && !fullScreen ? Bounds : RestoreBounds;
@@ -1177,7 +1252,7 @@ namespace IEViewer
             foreach (TabPage page in tabs.TabPages)
             {
                 BrowserTab tab = page as BrowserTab;
-                if (tab != null && Favorites.DeviceKey(tab.Browser.Url) == key)
+                if (tab != null && Favorites.DeviceKey(tab.EffectiveUrl) == key)
                     return tab;
             }
             return null;
@@ -1238,8 +1313,11 @@ namespace IEViewer
         {
             if (tab == null || tab.IsBlank)
                 return;
+            Uri u = tab.EffectiveUrl;
+            if (u == null)
+                return;
             List<string> one = new List<string>();
-            one.Add(tab.Browser.Url.ToString());
+            one.Add(u.ToString());
             WindowManager.Open(one, null, this, ""); // first, so the program never runs out of windows
             CloseTab(tab);
         }
@@ -1274,6 +1352,7 @@ namespace IEViewer
         {
             if (tab == null || string.IsNullOrEmpty(url))
                 return;
+            tab.RequestedUrl = url;
             try
             {
                 tab.Browser.Navigate(url);
@@ -1422,7 +1501,7 @@ namespace IEViewer
                 MessageBox.Show("เปิดหน้าเว็บที่ต้องการก่อน แล้วค่อยกดเพิ่มในรายการโปรด", Program.AppName);
                 return;
             }
-            string url = tab.Browser.Url.ToString();
+            string url = tab.EffectiveUrl.ToString();
             string name = InputDialog.Ask(this, "ตั้งชื่อรายการโปรด", "ชื่อที่จะแสดง (เช่น กล้องหน้าร้าน):", SafeTitle(tab.Browser));
             if (string.IsNullOrEmpty(name))
                 return;
@@ -1475,7 +1554,7 @@ namespace IEViewer
         void ShowAbout()
         {
             MessageBox.Show(
-                Program.AppName + " 1.1\r\n\r\n" +
+                Program.AppName + " 1.2\r\n\r\n" +
                 "เบราว์เซอร์ที่ใช้ engine ของ Internet Explorer 11 ซึ่งยังติดมากับ Windows\r\n" +
                 "สำหรับเปิดหน้าเว็บเก่าที่ต้องใช้ ActiveX เช่น กล้อง Dahua\r\n\r\n" +
                 "รายการโปรดเก็บไว้ที่:\r\n" + Favorites.FilePath,

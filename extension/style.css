@@ -36,3 +36,7 @@ textarea { width: 100%; box-sizing: border-box; font-family: Consolas, monospace
 pre { margin: 0 0 12px; font-size: 13px; }
 code { background: #eef2f6; padding: 1px 4px; border-radius: 4px; }
 #status { color: #1b7a3a; }
+#status2 { color: #1b7a3a; }
+.choice { display: block; margin: 6px 0; cursor: pointer; }
+.choice input { margin-right: 6px; }
+.note { color: #52606d; font-size: 13px; }

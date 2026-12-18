@@ -1,7 +1,13 @@
 const params = new URLSearchParams(location.search);
 const target = params.get('u') || '';
 const mode = params.get('mode') || '';
-const protocolUrl = 'ieview:' + encodeURIComponent(target);
+const newWindow = params.get('w') === '1';
+// "ieview:window:<url>" tells IE Viewer 1.2+ to give the page a window of its own.
+const protocolUrl = 'ieview:' + (newWindow ? 'window:' : '') + encodeURIComponent(target);
+
+if (newWindow) {
+  document.querySelector('h1').textContent = 'กำลังเปิดด้วย IE Viewer (หน้าต่างใหม่)…';
+}
 
 document.getElementById('url').textContent = target;
 

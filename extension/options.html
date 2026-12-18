@@ -32,10 +32,20 @@
 http://nvr.company.local/</pre>
     </div>
 
+    <h2>เปิดใน IE Viewer แบบไหน</h2>
+    <p>ใช้กับปุ่มไอคอน extension และการเปิดอัตโนมัติด้านบน</p>
+    <label class="choice"><input type="radio" name="openIn" value="tab"> แท็บใหม่ในหน้าต่าง IE Viewer ที่ใช้ล่าสุด</label>
+    <label class="choice"><input type="radio" name="openIn" value="window"> หน้าต่างใหม่ (หน้าต่างละกล้อง เหมาะกับการวางหลายกล้องบนจอ)</label>
+    <p class="note">ถ้ากล้องนั้นเปิดอยู่แล้ว IE Viewer จะสลับไปที่หน้าต่าง/แท็บเดิมแทนการเปิดซ้ำ</p>
+    <div class="buttons">
+      <button class="btn primary" id="save2">บันทึก</button>
+      <span id="status2"></span>
+    </div>
+
     <h2>วิธีใช้แบบไม่ตั้งอัตโนมัติ</h2>
     <ul>
       <li>กดไอคอน extension บนแถบเครื่องมือ เพื่อเปิดหน้าปัจจุบันด้วย IE Viewer</li>
-      <li>คลิกขวาที่หน้าเว็บหรือที่ลิงก์ แล้วเลือก “เปิด…ด้วย IE Viewer”</li>
+      <li>คลิกขวาที่หน้าเว็บหรือที่ลิงก์ แล้วเลือก “เปิด…ด้วย IE Viewer (แท็บ)” หรือ “(หน้าต่างใหม่)”</li>
     </ul>
   </main>
   <script src="options.js"></script>

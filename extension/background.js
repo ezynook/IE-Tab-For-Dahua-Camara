@@ -8,8 +8,21 @@ function isWebUrl(url) {
   return /^https?:\/\//i.test(url || '');
 }
 
-function launchUrl(url, mode) {
-  return LAUNCH_PAGE + '?u=' + encodeURIComponent(url) + (mode ? '&mode=' + mode : '');
+// mode: 'newtab' when launch.html was opened in a new browser tab.
+// newWindow: ask IE Viewer to open the page in a window of its own (one window per camera).
+function launchUrl(url, mode, newWindow) {
+  return (
+    LAUNCH_PAGE +
+    '?u=' + encodeURIComponent(url) +
+    (mode ? '&mode=' + mode : '') +
+    (newWindow ? '&w=1' : '')
+  );
+}
+
+// Options page setting for the toolbar button and auto-open rules: 'tab' (default) or 'window'.
+async function opensInNewWindow() {
+  const { openIn = 'tab' } = await chrome.storage.sync.get('openIn');
+  return openIn === 'window';
 }
 
 // --- auto-open rules -------------------------------------------------------------------------
@@ -52,24 +65,30 @@ async function getRules() {
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({ id: 'page', title: 'เปิดหน้านี้ด้วย IE Viewer', contexts: ['page'] });
-    chrome.contextMenus.create({ id: 'link', title: 'เปิดลิงก์นี้ด้วย IE Viewer', contexts: ['link'] });
+    chrome.contextMenus.create({ id: 'page', title: 'เปิดหน้านี้ด้วย IE Viewer (แท็บ)', contexts: ['page'] });
+    chrome.contextMenus.create({ id: 'page-window', title: 'เปิดหน้านี้ด้วย IE Viewer (หน้าต่างใหม่)', contexts: ['page'] });
+    chrome.contextMenus.create({ id: 'link', title: 'เปิดลิงก์นี้ด้วย IE Viewer (แท็บ)', contexts: ['link'] });
+    chrome.contextMenus.create({ id: 'link-window', title: 'เปิดลิงก์นี้ด้วย IE Viewer (หน้าต่างใหม่)', contexts: ['link'] });
   });
 });
 
-chrome.action.onClicked.addListener((tab) => {
+chrome.action.onClicked.addListener(async (tab) => {
   if (!isWebUrl(tab.url)) {
     chrome.runtime.openOptionsPage();
     return;
   }
-  chrome.tabs.update(tab.id, { url: launchUrl(tab.url) });
+  chrome.tabs.update(tab.id, { url: launchUrl(tab.url, '', await opensInNewWindow()) });
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId === 'link' && isWebUrl(info.linkUrl)) {
-    chrome.tabs.create({ url: launchUrl(info.linkUrl, 'newtab'), index: tab ? tab.index + 1 : undefined });
-  } else if (info.menuItemId === 'page' && tab && isWebUrl(info.pageUrl)) {
-    chrome.tabs.update(tab.id, { url: launchUrl(info.pageUrl) });
+  const newWindow = info.menuItemId === 'link-window' || info.menuItemId === 'page-window';
+  if ((info.menuItemId === 'link' || info.menuItemId === 'link-window') && isWebUrl(info.linkUrl)) {
+    chrome.tabs.create({
+      url: launchUrl(info.linkUrl, 'newtab', newWindow),
+      index: tab ? tab.index + 1 : undefined,
+    });
+  } else if ((info.menuItemId === 'page' || info.menuItemId === 'page-window') && tab && isWebUrl(info.pageUrl)) {
+    chrome.tabs.update(tab.id, { url: launchUrl(info.pageUrl, '', newWindow) });
   }
 });
 
@@ -86,7 +105,7 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
   const stored = await chrome.storage.session.get(key);
   if (stored[key] && stored[key] === new URL(details.url).host) return;
 
-  chrome.tabs.update(details.tabId, { url: launchUrl(details.url) });
+  chrome.tabs.update(details.tabId, { url: launchUrl(details.url, '', await opensInNewWindow()) });
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
