@@ -970,7 +970,8 @@ namespace IEViewer
         public readonly int Cols, Rows;
         public readonly Rectangle[] Cells;
 
-        public const int MaxSide = 8;
+        // Every cell runs its own live video in this one (32-bit) process, so the screen is limited to 3x3.
+        public const int MaxSide = 3;
 
         ViewLayout(string id, int cols, int rows, Rectangle[] cells)
         {
@@ -1010,8 +1011,8 @@ namespace IEViewer
             string[] v = id.Split('x');
             int c, r;
             if (v.Length == 2 && int.TryParse(v[0], out c) && int.TryParse(v[1], out r)
-                && c >= 1 && r >= 1 && c <= MaxSide && r <= MaxSide)
-                return Grid(c, r);
+                && c >= 1 && r >= 1)
+                return Grid(Math.Min(c, MaxSide), Math.Min(r, MaxSide)); // a bigger saved layout is cut down
             return Grid(1, 1);
         }
 
@@ -1844,7 +1845,7 @@ namespace IEViewer
         }
     }
 
-    // Button of the layout bar: a small picture of the layout, with the number of cells on dense ones.
+    // Button of the layout bar: a small picture of the layout.
     class LayoutButton : ToolStripButton
     {
         public readonly ViewLayout View;
@@ -1867,25 +1868,15 @@ namespace IEViewer
             Graphics g = e.Graphics;
             Rectangle box = new Rectangle((Width - 22) / 2, (Height - 16) / 2, 22, 16);
             Color ink = Checked ? Theme.Accent : Theme.Icon;
-            bool dense = View.Cells.Length > 9;
             using (Pen p = new Pen(ink))
             {
                 g.DrawRectangle(p, box);
-                if (!dense)
+                for (int i = 1; i < View.Cells.Length; i++)
                 {
-                    for (int i = 1; i < View.Cells.Length; i++)
-                    {
-                        Rectangle c = View.CellBounds(i, box.Size);
-                        c.Offset(box.Location);
-                        g.DrawRectangle(p, c);
-                    }
+                    Rectangle c = View.CellBounds(i, box.Size);
+                    c.Offset(box.Location);
+                    g.DrawRectangle(p, c);
                 }
-            }
-            if (dense)
-            {
-                using (Font f = new Font("Segoe UI", 8F, FontStyle.Bold))
-                    TextRenderer.DrawText(g, View.Cells.Length.ToString(), f, box, ink,
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             }
         }
     }
@@ -2026,17 +2017,11 @@ namespace IEViewer
             AddLayoutButton("1+5", "6 ช่อง (ใหญ่ 1 เล็ก 5)");
             AddLayoutButton("1+7", "8 ช่อง (ใหญ่ 1 เล็ก 7)");
             AddLayoutButton("3x3", "9 ช่อง");
-            AddLayoutButton("4x4", "16 ช่อง");
-            AddLayoutButton("5x5", "25 ช่อง");
-            AddLayoutButton("6x6", "36 ช่อง");
-            AddLayoutButton("8x8", "64 ช่อง");
             GlyphDropDownButton ddCustom = new GlyphDropDownButton(Glyph.Pencil, "จัดหน้าจอแบบอื่น");
             ddCustom.DropDownItems.Add(MenuItem("2 ช่อง ซ้าย / ขวา", null, delegate { SetLayout("2x1"); }));
             ddCustom.DropDownItems.Add(MenuItem("2 ช่อง บน / ล่าง", null, delegate { SetLayout("1x2"); }));
             ddCustom.DropDownItems.Add(MenuItem("3 ช่อง เรียงแนวนอน", null, delegate { SetLayout("3x1"); }));
             ddCustom.DropDownItems.Add(MenuItem("6 ช่อง (3 x 2)", null, delegate { SetLayout("3x2"); }));
-            ddCustom.DropDownItems.Add(MenuItem("8 ช่อง (4 x 2)", null, delegate { SetLayout("4x2"); }));
-            ddCustom.DropDownItems.Add(MenuItem("12 ช่อง (4 x 3)", null, delegate { SetLayout("4x3"); }));
             ddCustom.DropDownItems.Add(MenuItem("กำหนดเอง…", null, delegate { AskLayout(); }));
             ddCustom.DropDownItems.Add(new ToolStripSeparator());
             ddCustom.DropDownItems.Add(MenuItem("เรียงแท็บลงช่องตามลำดับ", null, delegate { tabs.ArrangeInOrder(); }));
@@ -2104,7 +2089,7 @@ namespace IEViewer
 
         void AskLayout()
         {
-            string text = InputDialog.Ask(this, "จัดหน้าจอ", "จำนวนช่อง แนวนอน x แนวตั้ง (สูงสุด 8x8) เช่น 3x2:", tabs.CurrentLayout.Cols + "x" + tabs.CurrentLayout.Rows);
+            string text = InputDialog.Ask(this, "จัดหน้าจอ", "จำนวนช่อง แนวนอน x แนวตั้ง (สูงสุด 3x3) เช่น 3x2:", tabs.CurrentLayout.Cols + "x" + tabs.CurrentLayout.Rows);
             if (text == null)
                 return;
             text = text.Trim().ToLowerInvariant().Replace(" ", "").Replace("*", "x").Replace("\u00D7", "x");
