@@ -411,20 +411,6 @@ namespace IEViewer
             return Uri.TryCreate(Setup.NormalizeAddress(url), UriKind.Absolute, out u) ? DeviceKey(u) : "";
         }
 
-        // Favorite name of the camera shown in this tab, or null.
-        internal static string NameFor(Uri u)
-        {
-            string key = DeviceKey(u);
-            if (key.Length == 0)
-                return null;
-            foreach (KeyValuePair<string, string> fav in Load())
-            {
-                if (DeviceKey(fav.Value) == key)
-                    return fav.Key;
-            }
-            return null;
-        }
-
         internal static void Add(string name, string url)
         {
             EnsureFile();
@@ -913,7 +899,7 @@ namespace IEViewer
 
     class BrowserTab : Panel
     {
-        public readonly ExtendedWebBrowser Browser;
+        public ExtendedWebBrowser Browser; // null until the tab first enters the grid, or after suspension
         public readonly CellHeader Header; // only visible while several tabs are on screen
         public string ToolTipText = "";
         public BrowserTab Replaced;        // tab this one took the cell from; comes back when this one closes
@@ -921,13 +907,8 @@ namespace IEViewer
         public BrowserTab()
         {
             Text = "แท็บใหม่";
-            Browser = new ExtendedWebBrowser();
-            Browser.Dock = DockStyle.Fill;
-            // Note: ScriptErrorsSuppressed is left off on purpose - it would also hide the
-            // camera login prompt and the ActiveX install/security prompts.
-            Controls.Add(Browser);
             Header = new CellHeader(this);
-            Controls.Add(Header); // after the page, so it is docked first
+            Controls.Add(Header);
         }
 
         // Last address this program asked the tab to open. Browser.Url only changes once the page
@@ -938,7 +919,7 @@ namespace IEViewer
         {
             get
             {
-                Uri u = Browser.Url;
+                Uri u = Browser == null ? null : Browser.Url;
                 return (u == null || u.ToString() == "about:blank")
                     && (string.IsNullOrEmpty(RequestedUrl) || RequestedUrl == "about:blank");
             }
@@ -949,7 +930,7 @@ namespace IEViewer
         {
             get
             {
-                Uri u = Browser.Url;
+                Uri u = Browser == null ? null : Browser.Url;
                 if (u != null && u.ToString() != "about:blank")
                     return u;
                 Uri r;
@@ -1377,7 +1358,7 @@ namespace IEViewer
                 t.Visible = true;
             }
             // Move the focus before the old page is hidden, else it would jump to the address box.
-            if (hadFocus && SelectedTab != null && !SelectedTab.ContainsFocus)
+            if (hadFocus && SelectedTab != null && SelectedTab.Browser != null && !SelectedTab.ContainsFocus)
                 SelectedTab.Browser.Focus();
             foreach (BrowserTab t in list)
             {
@@ -1903,10 +1884,14 @@ namespace IEViewer
         DragSource activeDrag;
         DropMarker dropMarker;
         readonly StatusStrip statusStrip;
-        readonly ToolStripStatusLabel lblStatus;
+        readonly ToolStripStatusLabel lblStatus, cameraStatus;
+        readonly System.Windows.Forms.Timer statusTimer = new System.Windows.Forms.Timer();
+        int hiddenCameraCount;
+        readonly Dictionary<string, string> cameraNames = new Dictionary<string, string>();
         readonly ContextMenuStrip tabMenu;
         BrowserTab tabMenuTarget;
         BrowserTab addressTab; // tab the address box was last filled for
+        bool restoringTabs;
 
         bool fullScreen;
         FormWindowState stateBeforeFullScreen;
@@ -1965,7 +1950,14 @@ namespace IEViewer
 
             tabs = new TabGrid();
             tabs.Dock = DockStyle.Fill;
-            tabs.SelectedIndexChanged += delegate { UpdateChrome(); };
+            tabs.SelectedIndexChanged += delegate
+            {
+                if (!restoringTabs)
+                {
+                    LoadVisibleTabs();
+                    UpdateChrome();
+                }
+            };
             tabs.TabsChanged += delegate { UpdateOpenCameras(); };
             tabs.LayoutChanged += delegate { OnLayoutChanged(); };
 
@@ -1987,11 +1979,12 @@ namespace IEViewer
 
             tabMenu = new ContextMenuStrip();
             tabMenu.Renderer = Theme.Renderer;
-            tabMenu.Items.Add("โหลดใหม่", null, delegate { if (tabMenuTarget != null) tabMenuTarget.Browser.Refresh(); });
+            tabMenu.Items.Add("โหลดใหม่", null, delegate { if (tabMenuTarget != null) RefreshTab(tabMenuTarget); });
             tabMenu.Items.Add("ทำสำเนาแท็บ", null, delegate
             {
-                if (tabMenuTarget != null && tabMenuTarget.Browser.Url != null)
-                    NewTab(tabMenuTarget.Browser.Url.ToString(), true);
+                Uri u = tabMenuTarget == null ? null : tabMenuTarget.EffectiveUrl;
+                if (u != null)
+                    NewTab(u.AbsoluteUri, true);
             });
             tabMenu.Items.Add("โหลดใหม่ทุกแท็บ", null, delegate { RefreshAllTabs(); });
             tabMenu.Items.Add("ย้ายไปหน้าต่างใหม่ (ต้องล็อกอินกล้องใหม่)", null, delegate { MoveToNewWindow(tabMenuTarget); });
@@ -2008,6 +2001,16 @@ namespace IEViewer
             lblStatus = new ToolStripStatusLabel();
             lblStatus.Spring = true;
             lblStatus.TextAlign = ContentAlignment.MiddleLeft;
+            // Some live pages report changes faster than a user can read the status strip.
+            // Sample only the active page, and only while there are pending updates.
+            statusTimer.Interval = 250;
+            statusTimer.Tick += delegate
+            {
+                statusTimer.Stop();
+                BrowserTab tab = CurrentTab;
+                if (tab != null && tab.Browser != null)
+                    lblStatus.Text = SafeStatus(tab.Browser);
+            };
             statusStrip.ShowItemToolTips = true;
             statusStrip.Items.Add(lblStatus);
 
@@ -2033,9 +2036,14 @@ namespace IEViewer
                 ShowCameraList(!cameraListWanted);
             });
             AddBarItem(btnCameraList);
-            ToolStripStatusLabel right = new ToolStripStatusLabel(); // same width as lblStatus: keeps the buttons centred
-            right.Spring = true;
-            statusStrip.Items.Add(right);
+            cameraStatus = new ToolStripStatusLabel(); // same width as lblStatus
+            cameraStatus.Spring = true;
+            cameraStatus.TextAlign = ContentAlignment.MiddleRight;
+            cameraStatus.IsLink = true;
+            cameraStatus.LinkColor = Theme.InkSecondary;
+            cameraStatus.ToolTipText = "ลดภาระเครื่องเมื่อดูหลายกล้อง";
+            cameraStatus.Click += delegate { ConfirmSuspendHiddenTabs(); };
+            statusStrip.Items.Add(cameraStatus);
             layoutButtons[0].Checked = true;
 
             // Fill control first, docked bars after it (the last one added ends up outermost).
@@ -2053,6 +2061,7 @@ namespace IEViewer
             if (disposing)
             {
                 Application.RemoveMessageFilter(this);
+                statusTimer.Dispose();
                 if (dropMarker != null)
                     dropMarker.Dispose();
             }
@@ -2062,8 +2071,7 @@ namespace IEViewer
         protected override void OnActivated(EventArgs e)
         {
             base.OnActivated(e);
-            if (cameraListWanted)
-                cameraPanel.SetCameras(Favorites.Load()); // may have been edited in Notepad
+            ReadCameraNames(); // favorites may have been edited in Notepad
         }
 
         // ---------------- several tabs on screen ----------------
@@ -2113,17 +2121,79 @@ namespace IEViewer
         {
             cameraListWanted = show;
             btnCameraList.Checked = show;
-            if (show)
-                cameraPanel.SetCameras(Favorites.Load());
             cameraPanel.Visible = show && !fullScreen;
+        }
+
+        // Camera pages can change their document title repeatedly during live view.
+        // Keep favorite lookups in memory and only rescan open devices on navigation or grid changes.
+        void ReadCameraNames()
+        {
+            List<KeyValuePair<string, string>> favorites = Favorites.Load();
+            cameraNames.Clear();
+            foreach (KeyValuePair<string, string> fav in favorites)
+            {
+                string key = Favorites.DeviceKey(fav.Value);
+                if (key.Length > 0 && !cameraNames.ContainsKey(key))
+                    cameraNames.Add(key, fav.Key);
+            }
+            cameraPanel.SetCameras(favorites);
         }
 
         void UpdateOpenCameras()
         {
+            int hidden = 0;
             HashSet<string> keys = new HashSet<string>();
             foreach (BrowserTab tab in tabs.TabPages)
-                keys.Add(Favorites.DeviceKey(tab.EffectiveUrl));
+            {
+                if (tab.Browser == null)
+                    continue;
+                string key = Favorites.DeviceKey(tab.EffectiveUrl);
+                if (key.Length == 0)
+                    continue;
+                keys.Add(key);
+                if (tabs.CellOf(tab) < 0)
+                    hidden++;
+            }
             cameraPanel.SetOpen(keys);
+            hiddenCameraCount = hidden;
+            cameraStatus.Text = hidden > 0 ? "พักกล้องนอกตาราง (" + hidden + ")"
+                : (tabs.IsMulti ? "ภาพกระตุก? วิธีใช้ Sub Stream" : "");
+        }
+
+        void ConfirmSuspendHiddenTabs()
+        {
+            if (hiddenCameraCount == 0)
+            {
+                MessageBox.Show(this, "ไม่มีกล้องที่โหลดอยู่นอกตาราง\r\n\r\n"
+                    + "ถ้าภาพกระตุก ให้เปิดหน้า Live ของแต่ละกล้อง แล้วเลือก Sub Stream 1 ถ้ายังไม่ได้เลือก\r\n"
+                    + "ถ้ามีเมนู Fluency Adjustment ให้ลองเลือก Fluency\r\n\r\n"
+                    + "เมื่อต้องการดูรายละเอียด ให้กลับไปเลือก Main Stream เฉพาะกล้องนั้น",
+                    Program.AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (MessageBox.Show(this, "ปิดหน้าเว็บกล้องนอกตารางและเก็บแท็บไว้หรือไม่?\r\n"
+                + "การบันทึกผ่านหน้าเว็บอาจหยุด งานที่ยังไม่บันทึกอาจหาย และอาจต้องล็อกอินใหม่เมื่อเรียกดูอีกครั้ง",
+                Program.AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+                SuspendHiddenTabs();
+        }
+
+        void SuspendHiddenTabs()
+        {
+            // Maximizing a cell is temporary: preserve all other cells in that grid.
+            foreach (BrowserTab tab in new List<BrowserTab>(tabs.TabPages))
+            {
+                if (tab.Browser == null || tabs.CellOf(tab) >= 0)
+                    continue;
+                Uri url = tab.EffectiveUrl;
+                if (Favorites.DeviceKey(url).Length == 0)
+                    continue;
+                tab.RequestedUrl = url.AbsoluteUri;
+                ExtendedWebBrowser old = tab.Browser;
+                tab.Browser = null;
+                old.Dispose();
+                UpdateTabTitle(tab);
+            }
+            UpdateOpenCameras();
         }
 
         // Sees every mouse press before the page does: a click inside a page makes its cell the active one.
@@ -2258,7 +2328,10 @@ namespace IEViewer
                 NewTab(item.Url, true, cell);
             }
             if (t.Split)
+            {
                 tabs.FillAfterDrop();
+                LoadVisibleTabs();
+            }
         }
 
         void BuildMainMenu()
@@ -2271,6 +2344,7 @@ namespace IEViewer
             m.Add(new ToolStripSeparator());
             m.Add(MenuItem("ดู 4 แท็บพร้อมกันในหน้าต่างเดียว", null, delegate { SetLayout("2x2"); }));
             m.Add(MenuItem("ดูทีละแท็บ", null, delegate { SetLayout("1x1"); }));
+            m.Add(MenuItem("พักกล้องนอกตาราง…", null, delegate { ConfirmSuspendHiddenTabs(); }));
             m.Add(new ToolStripSeparator());
             m.Add(MenuItem("หน้าต่างใหม่", null, delegate { WindowManager.Open(null, null, this, ""); }));
             m.Add(MenuItem("จัดเรียงหน้าต่างทั้งหมดให้เต็มจอ", null, delegate { WindowManager.Arrange(); }));
@@ -2297,6 +2371,8 @@ namespace IEViewer
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
+            ReadCameraNames();
+            restoringTabs = true;
             if (saved != null)
             {
                 cameraListChosen = saved.CameraList != (saved.Layout != "1x1"); // differs from the default
@@ -2304,7 +2380,7 @@ namespace IEViewer
                 SetLayout(saved.Layout);
             }
             foreach (string url in initialUrls)
-                NewTab(url, true); // select each once so its browser is created and starts loading
+                NewTab(url, false); // restore positions before starting any camera pages
             if (saved != null && saved.Cells.Count > 0)
             {
                 BrowserTab[] cells = new BrowserTab[saved.Cells.Count];
@@ -2318,10 +2394,13 @@ namespace IEViewer
                 if (!tabs.IsMulti && CurrentTab == null && tabs.TabCount > 0)
                     tabs.SelectedIndex = 0; // the tab on screen was a blank one, which is not saved
             }
+            else if (tabs.TabCount > 0)
+                tabs.ArrangeInOrder();
             if (pendingUrl.Length > 0)
                 OpenOrSwitch(pendingUrl);
-            else if (tabs.TabCount > 0 && (saved == null || saved.Cells.Count == 0))
-                tabs.SelectedIndex = 0;
+            restoringTabs = false;
+            LoadVisibleTabs();
+            UpdateChrome();
             LayoutAddressBox();
             if (tabs.TabCount == 0)
                 NewBlankTab();
@@ -2400,15 +2479,40 @@ namespace IEViewer
             get { return tabs.SelectedTab; }
         }
 
-        // cell: show it in this cell (default: see TabGrid.Select).
-        BrowserTab NewTab(string url, bool select, int cell = -1)
+        void LoadVisibleTabs()
         {
-            BrowserTab tab = new BrowserTab();
-            ExtendedWebBrowser wb = tab.Browser;
+            foreach (BrowserTab tab in tabs.SnapshotCells())
+            {
+                if (tab != null && tab.Browser == null && (!tabs.IsMaximized || tab == CurrentTab))
+                    Navigate(tab, tab.RequestedUrl);
+            }
+        }
 
-            wb.DocumentTitleChanged += delegate { UpdateTabTitle(tab); };
-            wb.Navigated += delegate { UpdateTabTitle(tab); if (tab == CurrentTab) UpdateChrome(); };
-            wb.StatusTextChanged += delegate { if (tab == CurrentTab) lblStatus.Text = SafeStatus(wb); };
+        void CreateBrowser(BrowserTab tab)
+        {
+            // Leave ScriptErrorsSuppressed off to preserve login and ActiveX prompts.
+            ExtendedWebBrowser wb = new ExtendedWebBrowser();
+            tab.Browser = wb;
+            wb.Dock = DockStyle.Fill;
+            wb.DocumentTitleChanged += delegate { if (tab.Browser == wb) UpdateTabTitle(tab); };
+            wb.Navigated += delegate
+            {
+                if (tab.Browser != wb)
+                    return;
+                UpdateTabTitle(tab);
+                UpdateOpenCameras();
+                if (tab == CurrentTab)
+                    UpdateChrome();
+            };
+            wb.StatusTextChanged += delegate
+            {
+                if (tab != CurrentTab || tab.Browser != wb || Disposing || IsDisposed)
+                    return;
+                if (tabs.IsMulti)
+                    statusTimer.Start();
+                else
+                    lblStatus.Text = SafeStatus(wb);
+            };
             wb.CanGoBackChanged += delegate { if (tab == CurrentTab) UpdateNavButtons(); };
             wb.CanGoForwardChanged += delegate { if (tab == CurrentTab) UpdateNavButtons(); };
             wb.PreviewKeyDown += delegate(object s, PreviewKeyDownEventArgs e)
@@ -2426,14 +2530,23 @@ namespace IEViewer
                     && !target.StartsWith("https:", StringComparison.OrdinalIgnoreCase))
                     return; // let the engine handle unusual pop-ups itself
                 e.Cancel = true;
-                BeginInvoke(new Action(delegate { NewTab(target, true); }));
+                BeginInvoke(new Action(delegate { if (tab.Browser == wb && !tab.IsDisposed) NewTab(target, true); }));
             };
             wb.WindowClosingRequested += delegate
             {
-                BeginInvoke(new Action(delegate { CloseTab(tab); }));
+                BeginInvoke(new Action(delegate { if (tab.Browser == wb) CloseTab(tab); }));
             };
+            tab.Controls.Add(wb);
+            wb.BringToFront(); // header must dock before the fill control
+        }
 
-            tab.Header.ActivateRequested += delegate { tabs.SelectedTab = tab; wb.Focus(); };
+        // A deferred tab starts with an address and label but no IE control or ActiveX instance.
+        BrowserTab NewTab(string url, bool select, int cell = -1)
+        {
+            BrowserTab tab = new BrowserTab();
+            tab.RequestedUrl = string.IsNullOrEmpty(url) ? "about:blank" : url;
+            UpdateTabTitle(tab);
+            tab.Header.ActivateRequested += delegate { tabs.SelectedTab = tab; tab.Browser.Focus(); };
             tab.Header.MaximizeRequested += delegate { tabs.ToggleMaximize(tab); };
             tab.Header.CloseRequested += delegate { BeginInvoke(new Action(delegate { CloseTab(tab); })); };
             tab.Header.MenuRequested += delegate(object s, MouseEventArgs e)
@@ -2456,8 +2569,6 @@ namespace IEViewer
                 tabs.Place(tab, cell);
             else if (select)
                 tabs.SelectedTab = tab;
-            Navigate(tab, string.IsNullOrEmpty(url) ? "about:blank" : url);
-            UpdateChrome();
             return tab;
         }
 
@@ -2473,7 +2584,7 @@ namespace IEViewer
             if (tab == null || !tabs.TabPages.Contains(tab))
                 return;
             tabs.Remove(tab); // also picks the tab to show instead
-            try { tab.Browser.Dispose(); }
+            try { if (tab.Browser != null) tab.Browser.Dispose(); }
             catch (Exception) { }
             tab.Dispose();
 
@@ -2489,6 +2600,8 @@ namespace IEViewer
                 if (tab != keep)
                     others.Add(tab);
             }
+            // Remove off-grid tabs first, or each vacated cell loads a page we're about to close.
+            others.Sort((a, b) => tabs.CellOf(a).CompareTo(tabs.CellOf(b)));
             foreach (BrowserTab tab in others)
                 CloseTab(tab);
         }
@@ -2497,7 +2610,7 @@ namespace IEViewer
         {
             foreach (BrowserTab tab in tabs.TabPages)
             {
-                if (!tab.IsBlank)
+                if (tab.Browser != null && !tab.IsBlank)
                 {
                     try { tab.Browser.Refresh(); }
                     catch (Exception) { }
@@ -2543,7 +2656,6 @@ namespace IEViewer
                 return;
             }
             BrowserTab first = null;
-            BrowserTab[] full = null; // cells when the last free one was taken; later cameras stay in the tab bar
             foreach (KeyValuePair<string, string> fav in favs)
             {
                 string url = Setup.NormalizeAddress(fav.Value);
@@ -2554,14 +2666,10 @@ namespace IEViewer
                 if (cur != null && cur.IsBlank)
                     Navigate(cur, url);
                 else
-                    cur = NewTab(url, true);
-                if (first == null)
+                    cur = NewTab(url, !tabs.IsFull && !tabs.IsMaximized);
+                if (first == null && tabs.CellOf(cur) >= 0)
                     first = cur;
-                if (full == null && tabs.IsFull)
-                    full = tabs.SnapshotCells();
             }
-            if (full != null)
-                tabs.RestoreCells(full);
             if (first != null)
                 tabs.SelectedTab = first;
         }
@@ -2599,6 +2707,8 @@ namespace IEViewer
             if (tab == null || string.IsNullOrEmpty(url))
                 return;
             tab.RequestedUrl = url;
+            if (tab.Browser == null)
+                CreateBrowser(tab);
             UpdateOpenCameras();
             try
             {
@@ -2618,6 +2728,14 @@ namespace IEViewer
             BrowserTab tab = CurrentTab ?? NewTab("about:blank", true);
             Navigate(tab, url);
             tab.Browser.Focus();
+        }
+
+        void RefreshTab(BrowserTab tab)
+        {
+            if (tab.Browser == null)
+                tabs.SelectedTab = tab;
+            else
+                tab.Browser.Refresh();
         }
 
         void RefreshCurrent()
@@ -2669,21 +2787,23 @@ namespace IEViewer
         // with the favorite name of the camera, else its IP / host name. The page title goes in the tooltip.
         void UpdateTabTitle(BrowserTab tab)
         {
-            string title = SafeTitle(tab.Browser);
-            Uri u = tab.Browser.Url;
-            bool isWeb = Favorites.DeviceKey(u).Length > 0;
-            string label = isWeb ? Favorites.NameFor(u) : null;
+            string title = tab.Browser == null ? "" : SafeTitle(tab.Browser);
+            Uri u = tab.EffectiveUrl;
+            string key = Favorites.DeviceKey(u);
+            bool isWeb = key.Length > 0;
+            string label;
+            cameraNames.TryGetValue(key, out label);
             if (string.IsNullOrEmpty(label))
                 label = isWeb ? (u.IsDefaultPort ? u.Host : u.Host + ":" + u.Port) : (title.Length > 0 ? title : "แท็บใหม่");
             tab.ToolTipText = isWeb ? label + "\r\n" + title + "\r\n" + u : label;
             tab.Text = label.Length > 28 ? label.Substring(0, 27) + "\u2026" : label;
             if (tab == CurrentTab)
                 Text = label + " - " + Program.AppName;
-            UpdateOpenCameras();
         }
 
         void UpdateChrome()
         {
+            statusTimer.Stop();
             BrowserTab tab = CurrentTab;
             // Never overwrite an address the user is typing, unless they switched to another tab.
             bool mayReplaceAddress = tab != addressTab || !txtAddress.Focused || !txtAddress.TextBox.Modified;
@@ -2764,7 +2884,8 @@ namespace IEViewer
             try
             {
                 Favorites.Add(name.Trim(), url);
-                cameraPanel.SetCameras(Favorites.Load());
+                ReadCameraNames();
+                UpdateTabTitle(tab);
             }
             catch (Exception ex)
             {
