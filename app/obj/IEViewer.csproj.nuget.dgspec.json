@@ -1,0 +1,62 @@
+{
+  "format": 1,
+  "restore": {
+    "/Users/nook/Desktop/IE-Tab-For-Dahua-Camara/app/IEViewer.csproj": {}
+  },
+  "projects": {
+    "/Users/nook/Desktop/IE-Tab-For-Dahua-Camara/app/IEViewer.csproj": {
+      "version": "1.0.0",
+      "restore": {
+        "projectUniqueName": "/Users/nook/Desktop/IE-Tab-For-Dahua-Camara/app/IEViewer.csproj",
+        "projectName": "IEViewer",
+        "projectPath": "/Users/nook/Desktop/IE-Tab-For-Dahua-Camara/app/IEViewer.csproj",
+        "packagesPath": "/Users/nook/.nuget/packages/",
+        "outputPath": "/Users/nook/Desktop/IE-Tab-For-Dahua-Camara/app/obj/",
+        "projectStyle": "PackageReference",
+        "configFilePaths": [
+          "/Users/nook/.nuget/NuGet/NuGet.Config"
+        ],
+        "originalTargetFrameworks": [
+          "net48"
+        ],
+        "sources": {
+          "/opt/homebrew/Cellar/dotnet/11.0.101/libexec/library-packs": {},
+          "https://api.nuget.org/v3/index.json": {}
+        },
+        "frameworks": {
+          "net48": {
+            "framework": "net48",
+            "targetAlias": "net48",
+            "projectReferences": {}
+          }
+        },
+        "warningProperties": {
+          "warnAsError": [
+            "NU1605"
+          ]
+        },
+        "restoreAuditProperties": {
+          "enableAudit": "true",
+          "auditLevel": "low",
+          "auditMode": "direct"
+        },
+        "SdkAnalysisLevel": "11.0.100"
+      },
+      "frameworks": {
+        "net48": {
+          "framework": "net48",
+          "targetAlias": "net48",
+          "dependencies": {
+            "Microsoft.NETFramework.ReferenceAssemblies": {
+              "suppressParent": "All",
+              "target": "Package",
+              "version": "[1.0.3, )",
+              "autoReferenced": true
+            }
+          },
+          "runtimeIdentifierGraphPath": "/opt/homebrew/Cellar/dotnet/11.0.101/libexec/sdk/11.0.101/RuntimeIdentifierGraph.json"
+        }
+      }
+    }
+  }
+}
