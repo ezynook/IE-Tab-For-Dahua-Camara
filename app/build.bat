@@ -18,7 +18,7 @@ set PLATFORM=x86
 if /i "%~1"=="x64" set PLATFORM=x64
 
 "%CSC%" /nologo /target:winexe /platform:%PLATFORM% /optimize+ /codepage:65001 ^
-  /win32icon:app.ico /out:IEViewer.exe ^
+  /resource:LiveStream.js,LiveStream.js /win32icon:app.ico /out:IEViewer.exe ^
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
   IEViewer.cs
 if errorlevel 1 (

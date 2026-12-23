@@ -427,11 +427,12 @@ namespace IEViewer
         public string Layout = "1x1";           // ViewLayout.Id
         public List<int> Cells = new List<int>(); // per cell: index into Urls, -1 = empty
         public bool CameraList;
+        public bool AutoStream = true;
     }
 
     // Windows and tabs that were open when the program closed, reopened on the next start.
-    // session.txt: a "[window] x,y,width,height,maximized,layout,cells,cameralist" line, then one URL per line,
-    // per window. cells = "0;2;-1": which URL is in each cell of the layout (the last three are missing in old files).
+    // session.txt: a "[window] x,y,width,height,maximized,layout,cells,cameralist,autostream" line, then one URL per line,
+    // per window. cells = "0;2;-1": which URL is in each cell of the layout (trailing settings are optional in old files).
     static class Session
     {
         static string FilePath
@@ -469,6 +470,7 @@ namespace IEViewer
                                 cur.Cells.Add(int.TryParse(c, out index) ? index : -1);
                             }
                             cur.CameraList = v[7].Trim() == "1";
+                            cur.AutoStream = v.Length < 9 || v[8].Trim() != "0";
                         }
                         continue;
                     }
@@ -499,7 +501,7 @@ namespace IEViewer
                 {
                     Rectangle b = w.Bounds;
                     lines.Add("[window] " + b.X + "," + b.Y + "," + b.Width + "," + b.Height + "," + (w.Maximized ? "1" : "0")
-                        + "," + w.Layout + "," + string.Join(";", w.Cells) + "," + (w.CameraList ? "1" : "0"));
+                        + "," + w.Layout + "," + string.Join(";", w.Cells) + "," + (w.CameraList ? "1" : "0") + "," + (w.AutoStream ? "1" : "0"));
                     lines.AddRange(w.Urls);
                 }
                 File.WriteAllLines(FilePath, lines.ToArray(), new UTF8Encoding(false));
@@ -900,6 +902,9 @@ namespace IEViewer
     class BrowserTab : Panel
     {
         public ExtendedWebBrowser Browser; // null until the tab first enters the grid, or after suspension
+        public bool? WantSubStream;
+        public bool VerifyStream;
+        public int StreamTick; // 0 = idle, positive = waiting for the Live page, -1 = no match
         public readonly CellHeader Header; // only visible while several tabs are on screen
         public string ToolTipText = "";
         public BrowserTab Replaced;        // tab this one took the cell from; comes back when this one closes
@@ -1885,6 +1890,8 @@ namespace IEViewer
         DropMarker dropMarker;
         readonly StatusStrip statusStrip;
         readonly ToolStripStatusLabel lblStatus, cameraStatus;
+        readonly ToolStripMenuItem autoStream = new ToolStripMenuItem("สลับ Main / Sub Stream อัตโนมัติ");
+        readonly System.Windows.Forms.Timer streamTimer = new System.Windows.Forms.Timer();
         readonly System.Windows.Forms.Timer statusTimer = new System.Windows.Forms.Timer();
         int hiddenCameraCount;
         readonly Dictionary<string, string> cameraNames = new Dictionary<string, string>();
@@ -1938,6 +1945,11 @@ namespace IEViewer
             btnNewTab = new GlyphButton(Glyph.Plus, "แท็บใหม่ (Ctrl+T)", delegate { NewBlankTab(); });
 
             ddMenu = new GlyphDropDownButton(Glyph.Menu, "เมนู");
+            autoStream.CheckOnClick = true;
+            autoStream.Checked = saved == null || saved.AutoStream;
+            autoStream.CheckedChanged += delegate { ScheduleStreams(); };
+            streamTimer.Interval = 300;
+            streamTimer.Tick += delegate { ApplyStreams(); };
             BuildMainMenu();
 
             toolStrip = new ToolStrip();
@@ -2062,6 +2074,7 @@ namespace IEViewer
             {
                 Application.RemoveMessageFilter(this);
                 statusTimer.Dispose();
+                streamTimer.Dispose();
                 if (dropMarker != null)
                     dropMarker.Dispose();
             }
@@ -2156,18 +2169,24 @@ namespace IEViewer
             }
             cameraPanel.SetOpen(keys);
             hiddenCameraCount = hidden;
-            cameraStatus.Text = hidden > 0 ? "พักกล้องนอกตาราง (" + hidden + ")"
-                : (tabs.IsMulti ? "ภาพกระตุก? วิธีใช้ Sub Stream" : "");
+            UpdateCameraStatus();
+        }
+
+        void UpdateCameraStatus()
+        {
+            int manual = Array.FindAll(tabs.SnapshotCells(), t => t != null && t.StreamTick < 0).Length;
+            cameraStatus.Text = hiddenCameraCount > 0 ? "พักกล้องนอกตาราง (" + hiddenCameraCount + ")"
+                : manual > 0 ? "เลือกเอง " + manual + " ช่อง"
+                : tabs.IsMulti ? "ภาพกระตุก? วิธีใช้ Sub Stream" : "";
         }
 
         void ConfirmSuspendHiddenTabs()
         {
             if (hiddenCameraCount == 0)
             {
-                MessageBox.Show(this, "ไม่มีกล้องที่โหลดอยู่นอกตาราง\r\n\r\n"
-                    + "ถ้าภาพกระตุก ให้เปิดหน้า Live ของแต่ละกล้อง แล้วเลือก Sub Stream 1 ถ้ายังไม่ได้เลือก\r\n"
-                    + "ถ้ามีเมนู Fluency Adjustment ให้ลองเลือก Fluency\r\n\r\n"
-                    + "เมื่อต้องการดูรายละเอียด ให้กลับไปเลือก Main Stream เฉพาะกล้องนั้น",
+                MessageBox.Show(this, "ถ้าโปรแกรมตรวจปุ่มสตรีมไม่ได้ ให้เลือกในหน้า Live ของกล้อง\r\n\r\n"
+                    + "หลายช่อง ใช้ Sub Stream 1\r\nขยายช่องเดียว ใช้ Main Stream\r\n"
+                    + "ตรวจว่าปุ่มนั้นไม่ได้ถูกเลือกอยู่ก่อนกด เพื่อป้องกันภาพดับ",
                     Program.AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -2205,15 +2224,27 @@ namespace IEViewer
                 activeDrag.Cancel();
                 return true;
             }
-            if ((m.Msg == WM_LBUTTONDOWN || m.Msg == WM_RBUTTONDOWN || m.Msg == WM_MBUTTONDOWN) && tabs.IsMulti)
+            bool mouseDown = m.Msg == WM_LBUTTONDOWN || m.Msg == WM_RBUTTONDOWN || m.Msg == WM_MBUTTONDOWN;
+            bool loginInput = m.Msg == WM_LBUTTONDOWN || (m.Msg == WM_KEYDOWN && (Keys)(int)m.WParam == Keys.Enter);
+            if ((mouseDown && tabs.IsMulti) || (loginInput && autoStream.Checked))
             {
                 Control c = Control.FromChildHandle(m.HWnd);
                 if (c is CellHeader)
                     return false; // handles its own clicks (and drags)
                 while (c != null && !(c is BrowserTab))
                     c = c.Parent;
-                if (c != null)
-                    tabs.ActivateCell(tabs.CellOf((BrowserTab)c));
+                BrowserTab tab = c as BrowserTab;
+                if (tab != null && tabs.CellOf(tab) >= 0)
+                {
+                    if (mouseDown && tabs.IsMulti)
+                        tabs.ActivateCell(tabs.CellOf(tab));
+                    // Some cameras reveal Live in the same document after an AJAX login.
+                    if (loginInput && tab.StreamTick != 0 && tab.WantSubStream != null && !tab.VerifyStream)
+                    {
+                        tab.StreamTick = 1;
+                        streamTimer.Start();
+                    }
+                }
             }
             return false;
         }
@@ -2344,6 +2375,7 @@ namespace IEViewer
             m.Add(new ToolStripSeparator());
             m.Add(MenuItem("ดู 4 แท็บพร้อมกันในหน้าต่างเดียว", null, delegate { SetLayout("2x2"); }));
             m.Add(MenuItem("ดูทีละแท็บ", null, delegate { SetLayout("1x1"); }));
+            m.Add(autoStream);
             m.Add(MenuItem("พักกล้องนอกตาราง…", null, delegate { ConfirmSuspendHiddenTabs(); }));
             m.Add(new ToolStripSeparator());
             m.Add(MenuItem("หน้าต่างใหม่", null, delegate { WindowManager.Open(null, null, this, ""); }));
@@ -2423,6 +2455,7 @@ namespace IEViewer
             foreach (BrowserTab tab in tabs.SnapshotCells())
                 w.Cells.Add(savedTabs.IndexOf(tab));
             w.CameraList = cameraListWanted;
+            w.AutoStream = autoStream.Checked;
             w.Maximized = fullScreen || WindowState == FormWindowState.Maximized;
             w.Bounds = WindowState == FormWindowState.Normal && !fullScreen ? Bounds : RestoreBounds;
             if (fullScreen && WindowState == FormWindowState.Maximized && stateBeforeFullScreen == FormWindowState.Normal)
@@ -2486,6 +2519,95 @@ namespace IEViewer
                 if (tab != null && tab.Browser == null && (!tabs.IsMaximized || tab == CurrentTab))
                     Navigate(tab, tab.RequestedUrl);
             }
+            ScheduleStreams();
+        }
+
+        // A layout change can arrive during login or a double-click. Only act on the latest
+        // visible layout, never on a background tab or merely because another cell got focus.
+        void ScheduleStreams()
+        {
+            bool pending = false;
+            foreach (BrowserTab tab in tabs.TabPages)
+            {
+                bool visible = tabs.CellOf(tab) >= 0 && (!tabs.IsMaximized || tab == CurrentTab);
+                if (!autoStream.Checked || !visible || tab.Browser == null || tab.RequestedUrl == "about:blank")
+                {
+                    tab.WantSubStream = null;
+                    tab.StreamTick = 0;
+                    continue;
+                }
+                bool sub = tabs.IsMulti && !tabs.IsMaximized;
+                if (tab.WantSubStream != sub)
+                {
+                    tab.WantSubStream = sub;
+                    tab.VerifyStream = false;
+                    tab.StreamTick = 1;
+                }
+                pending |= tab.StreamTick > 0;
+            }
+            streamTimer.Enabled = pending;
+            UpdateCameraStatus();
+        }
+
+        static string ReadStreamScript()
+        {
+            using (Stream stream = typeof(MainForm).Assembly.GetManifestResourceStream("LiveStream.js"))
+            using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                return reader.ReadToEnd().Trim();
+        }
+
+        static readonly string streamScript = ReadStreamScript();
+
+        void ApplyStreams()
+        {
+            streamTimer.Stop();
+            foreach (BrowserTab tab in tabs.SnapshotCells())
+            {
+                if (tab == null || tab.StreamTick <= 0 || !autoStream.Checked || tab.Browser == null)
+                    continue;
+                // Probe at 0.3, 0.9, 2.1, 4.5 and 9.3 seconds, then stop until new input.
+                int tick = tab.StreamTick++;
+                if (tick != 1 && tick != 3 && tick != 7 && tick != 15 && tick != 31)
+                    continue;
+                ExtendedWebBrowser browser = tab.Browser;
+                bool? target = tab.WantSubStream;
+                string result = null;
+                bool invoked = false;
+                try
+                {
+                    string title = SafeTitle(browser);
+                    if (Favorites.DeviceKey(browser.Url).Length > 0 &&
+                        (title.IndexOf("Dahua", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         title.Replace(" ", "").IndexOf("WebService", StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        var document = browser.Document;
+                        if (document != null)
+                        {
+                            string script = streamScript + (target == true ? "(true" : "(false")
+                                + (tab.VerifyStream ? ",true)" : ")");
+                            invoked = true;
+                            result = document.InvokeScript("eval", new object[] { script }) as string;
+                        }
+                    }
+                }
+                catch (COMException) { } // navigating or logging in
+                catch (InvalidOperationException) { }
+                catch (UnauthorizedAccessException) { }
+                if (browser != tab.Browser || target != tab.WantSubStream)
+                    continue;
+                if (result == "matched")
+                    tab.StreamTick = 0;
+                else if (invoked && !tab.VerifyStream && (result == "requested" || result == null))
+                {
+                    // An interrupted COM call could already have dispatched the click.
+                    tab.VerifyStream = true;
+                    tab.StreamTick = 1;
+                }
+                else if (tick >= 31)
+                    tab.StreamTick = -1;
+            }
+            if (!IsDisposed && !Disposing)
+                ScheduleStreams();
         }
 
         void CreateBrowser(BrowserTab tab)
@@ -2503,6 +2625,13 @@ namespace IEViewer
                 UpdateOpenCameras();
                 if (tab == CurrentTab)
                     UpdateChrome();
+            };
+            wb.DocumentCompleted += delegate(object sender, WebBrowserDocumentCompletedEventArgs e)
+            {
+                if (tab.Browser != wb || restoringTabs || Disposing || IsDisposed || e.Url != wb.Url)
+                    return;
+                tab.WantSubStream = null;
+                ScheduleStreams();
             };
             wb.StatusTextChanged += delegate
             {

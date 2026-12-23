@@ -10,6 +10,25 @@ using System.Windows.Forms;
 namespace IEViewer
 {
     // Replace only the IE/ActiveX boundary. The real WinForms tabs, layout and menus run under Mono.
+    public class CameraDocument
+    {
+        public readonly List<string> Targets = new List<string>();
+        public string Result = "requested";
+        public int Verifications;
+        public object InvokeScript(string method, object[] args)
+        {
+            string script = (string)args[0];
+            if (method != "eval" || !script.Contains("querySelectorAll")) throw new Exception("Invalid script");
+            if (script.EndsWith(",true)"))
+            {
+                Verifications++;
+                return "matched";
+            }
+            Targets.Add(script.EndsWith("(true)") ? "sub" : "main");
+            return Result;
+        }
+    }
+
     public class WebBrowser : Control
     {
         public static readonly List<string> Requests = new List<string>();
@@ -21,6 +40,12 @@ namespace IEViewer
         protected object ActiveXInstance { get { return null; } }
         protected virtual void CreateSink() {}
         protected virtual void DetachSink() {}
+        public CameraDocument Document = new CameraDocument();
+        public event EventHandler<WebBrowserDocumentCompletedEventArgs> DocumentCompleted;
+        public void Complete()
+        {
+            if (DocumentCompleted != null) DocumentCompleted(this, new WebBrowserDocumentCompletedEventArgs(url));
+        }
         public event EventHandler Navigated, DocumentTitleChanged;
         public event EventHandler StatusTextChanged;
         public void SetStatus(string text)
@@ -37,6 +62,7 @@ namespace IEViewer
             url = new Uri(address);
             Requests.Add(url.Host);
             Navigated(this, EventArgs.Empty);
+            Complete();
         }
         public void ChangeTitle() { DocumentTitleChanged(this, EventArgs.Empty); }
         public override void Refresh() { if (url != null) Navigate(url.AbsoluteUri); }
@@ -60,6 +86,16 @@ namespace IEViewer
         static void Invoke(MainForm form, string name, params object[] args)
         {
             typeof(MainForm).GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance).Invoke(form, args);
+        }
+
+        static void Pump(int milliseconds)
+        {
+            var start = System.Diagnostics.Stopwatch.StartNew();
+            while (start.ElapsedMilliseconds < milliseconds)
+            {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(10);
+            }
         }
 
         [STAThread]
@@ -142,6 +178,80 @@ namespace IEViewer
                 Check("close others without loading discarded tabs", Loaded(), "");
             }
             WebBrowser.Requests.Clear();
+            using (var form = new MainForm(saved.Urls, "", saved))
+            {
+                form.Show();
+                var grid = form.Controls.OfType<TabGrid>().Single();
+                var zoom = grid.SelectedTab;
+                var other = grid.TabPages[1];
+                var doc = zoom.Browser.Document;
+                other.Browser.Document.Result = "waiting";
+                Pump(550);
+                Check("sub on restore in grid", string.Join(",", doc.Targets), "sub");
+                other.Browser.Document.Result = "matched";
+                Pump(1100);
+                Check("retry after delayed Live UI", other.Browser.Document.Targets.Count >= 2, true);
+                Check("no repeat click after stream request", doc.Targets.Count, 1);
+                Check("verify switch without clicking again", doc.Verifications, 1);
+                grid.ToggleMaximize(zoom);
+                Pump(550);
+                Check("maximize changes selected camera", string.Join(",", doc.Targets), "sub,main");
+                Check("other cells never promoted", other.Browser.Document.Targets.Contains("main"), false);
+                grid.ToggleMaximize(zoom);
+                Pump(550);
+                Check("unzoom returns to sub", string.Join(",", doc.Targets), "sub,main,sub");
+                grid.SetLayout(ViewLayout.Grid(1,1), true);
+                Pump(550);
+                Check("single cell returns to main", doc.Targets.LastOrDefault(), "main");
+                grid.SetLayout(ViewLayout.Grid(2,2), true);
+                grid.ToggleMaximize(zoom);
+                Pump(550);
+                Check("cancel stale switch on quick resize", doc.Targets.LastOrDefault(), "main");
+                var menu = form.Controls.OfType<ToolStrip>().Where(t => !(t is StatusStrip)).Single()
+                    .Items.OfType<ToolStripDropDownButton>().Last();
+                var auto = menu.DropDownItems.OfType<ToolStripMenuItem>().FirstOrDefault(i => i.CheckOnClick);
+                Check("stream menu enabled by default", auto != null && auto.Checked, true);
+                if (auto != null)
+                {
+                    auto.PerformClick();
+                    int before = doc.Targets.Count;
+                    grid.ToggleMaximize(zoom);
+                    Pump(550);
+                    Check("manual mode leaves cameras alone", doc.Targets.Count, before);
+                    Session.Save(new List<SavedWindow> { form.ToSavedWindow() });
+                    var state = Session.Load().Single();
+                    using (var restored = new MainForm(state.Urls, "", state))
+                    {
+                        restored.Show();
+                        Pump(550);
+                        var first = restored.Controls.OfType<TabGrid>().Single().SelectedTab;
+                        Check("manual mode survives restart", first.Browser.Document.Targets.Count, 0);
+                    }
+                    auto.PerformClick();
+                    Pump(550);
+                    Check("reenable syncs current layout", doc.Targets.LastOrDefault(), "sub");
+                }
+            }
+            using (var form = new MainForm(saved.Urls, "", saved))
+            {
+                form.Show();
+                var grid = form.Controls.OfType<TabGrid>().Single();
+                var browser = grid.SelectedTab.Browser;
+                browser.Document.Result = "unknown";
+                for (int i = 0; i < 40; i++) Invoke(form, "ApplyStreams");
+                Check("bounded checks for unknown controls", browser.Document.Targets.Count, 5);
+                var bar = form.Controls.OfType<StatusStrip>().Single();
+                Check("show manual fallback", bar.Items[bar.Items.Count - 1].Text.Contains("เลือกเอง"), true);
+                browser.Document.Result = "matched";
+                Message enter = Message.Create(browser.Handle, 0x100, (IntPtr)13, IntPtr.Zero);
+                form.PreFilterMessage(ref enter);
+                Pump(550);
+                Check("try again after AJAX login", browser.Document.Targets.Count, 6);
+                browser.DocumentTitle = "Other site";
+                browser.Complete();
+                Pump(550);
+                Check("skip other websites", browser.Document.Targets.Count, 6);
+            }
             using (var form = WindowManager.Open(null, new SavedWindow { Layout = "2x2" }, null, ""))
             {
                 WebBrowser.Requests.Clear();

@@ -16,6 +16,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="IEViewer.cs" />
+    <EmbeddedResource Include="LiveStream.js" LogicalName="LiveStream.js" />
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Drawing" />
   </ItemGroup>
