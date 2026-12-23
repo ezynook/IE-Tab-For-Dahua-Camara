@@ -438,10 +438,14 @@ namespace IEViewer
         public Rectangle Bounds = Rectangle.Empty; // empty = let Windows place it
         public bool Maximized;
         public List<string> Urls = new List<string>();
+        public string Layout = "1x1";           // ViewLayout.Id
+        public List<int> Cells = new List<int>(); // per cell: index into Urls, -1 = empty
+        public bool CameraList;
     }
 
     // Windows and tabs that were open when the program closed, reopened on the next start.
-    // session.txt: a "[window] x,y,width,height,maximized" line, then one URL per line, per window.
+    // session.txt: a "[window] x,y,width,height,maximized,layout,cells,cameralist" line, then one URL per line,
+    // per window. cells = "0;2;-1": which URL is in each cell of the layout (the last three are missing in old files).
     static class Session
     {
         static string FilePath
@@ -470,6 +474,16 @@ namespace IEViewer
                             && int.TryParse(v[2].Trim(), out w) && int.TryParse(v[3].Trim(), out h) && w > 200 && h > 150)
                             cur.Bounds = new Rectangle(x, y, w, h);
                         cur.Maximized = v.Length >= 5 && v[4].Trim() == "1";
+                        if (v.Length >= 8)
+                        {
+                            cur.Layout = v[5].Trim();
+                            foreach (string c in v[6].Split(';'))
+                            {
+                                int index;
+                                cur.Cells.Add(int.TryParse(c, out index) ? index : -1);
+                            }
+                            cur.CameraList = v[7].Trim() == "1";
+                        }
                         continue;
                     }
                     string url = Setup.NormalizeIncoming(line); // http/https only
@@ -498,7 +512,8 @@ namespace IEViewer
                 foreach (SavedWindow w in windows)
                 {
                     Rectangle b = w.Bounds;
-                    lines.Add("[window] " + b.X + "," + b.Y + "," + b.Width + "," + b.Height + "," + (w.Maximized ? "1" : "0"));
+                    lines.Add("[window] " + b.X + "," + b.Y + "," + b.Width + "," + b.Height + "," + (w.Maximized ? "1" : "0")
+                        + "," + w.Layout + "," + string.Join(";", w.Cells) + "," + (w.CameraList ? "1" : "0"));
                     lines.AddRange(w.Urls);
                 }
                 File.WriteAllLines(FilePath, lines.ToArray(), new UTF8Encoding(false));
@@ -554,7 +569,7 @@ namespace IEViewer
         // urls empty = one blank tab with the cursor in the address box.
         internal static MainForm Open(List<string> urls, SavedWindow placement, MainForm from, string pendingUrl)
         {
-            MainForm f = new MainForm(urls, pendingUrl);
+            MainForm f = new MainForm(urls, pendingUrl, placement);
             if (placement != null && !placement.Bounds.IsEmpty && IsOnScreen(placement.Bounds))
             {
                 f.StartPosition = FormStartPosition.Manual;
@@ -896,9 +911,12 @@ namespace IEViewer
         }
     }
 
-    class BrowserTab : TabPage
+    class BrowserTab : Panel
     {
         public readonly ExtendedWebBrowser Browser;
+        public readonly CellHeader Header; // only visible while several tabs are on screen
+        public string ToolTipText = "";
+        public BrowserTab Replaced;        // tab this one took the cell from; comes back when this one closes
 
         public BrowserTab()
         {
@@ -908,6 +926,8 @@ namespace IEViewer
             // Note: ScriptErrorsSuppressed is left off on purpose - it would also hide the
             // camera login prompt and the ActiveX install/security prompts.
             Controls.Add(Browser);
+            Header = new CellHeader(this);
+            Controls.Add(Header); // after the page, so it is docked first
         }
 
         // Last address this program asked the tab to open. Browser.Url only changes once the page
@@ -939,32 +959,974 @@ namespace IEViewer
     }
 
     // ------------------------------------------------------------------------------------------
+    // Multi-view: several tabs on screen at once (like the Dahua SmartPSS live view)
+    // ------------------------------------------------------------------------------------------
+
+    // How the page area is divided. Cells are rectangles on a Cols x Rows raster.
+    // Id is what the session file stores: "2x2" = plain grid, "1+5" / "1+7" = one big cell plus small ones.
+    class ViewLayout
+    {
+        public readonly string Id;
+        public readonly int Cols, Rows;
+        public readonly Rectangle[] Cells;
+
+        public const int MaxSide = 8;
+
+        ViewLayout(string id, int cols, int rows, Rectangle[] cells)
+        {
+            Id = id;
+            Cols = cols;
+            Rows = rows;
+            Cells = cells;
+        }
+
+        public static ViewLayout Grid(int cols, int rows)
+        {
+            Rectangle[] cells = new Rectangle[cols * rows];
+            for (int i = 0; i < cells.Length; i++)
+                cells[i] = new Rectangle(i % cols, i / cols, 1, 1);
+            return new ViewLayout(cols + "x" + rows, cols, rows, cells);
+        }
+
+        // One big cell top-left, small ones down the right side and along the bottom.
+        static ViewLayout BigAndSmall(int side)
+        {
+            List<Rectangle> cells = new List<Rectangle>();
+            cells.Add(new Rectangle(0, 0, side - 1, side - 1));
+            for (int y = 0; y < side - 1; y++)
+                cells.Add(new Rectangle(side - 1, y, 1, 1));
+            for (int x = 0; x < side; x++)
+                cells.Add(new Rectangle(x, side - 1, 1, 1));
+            return new ViewLayout("1+" + (cells.Count - 1), side, side, cells.ToArray());
+        }
+
+        public static ViewLayout Parse(string id)
+        {
+            id = (id ?? "").Trim();
+            if (id == "1+5")
+                return BigAndSmall(3);
+            if (id == "1+7")
+                return BigAndSmall(4);
+            string[] v = id.Split('x');
+            int c, r;
+            if (v.Length == 2 && int.TryParse(v[0], out c) && int.TryParse(v[1], out r)
+                && c >= 1 && r >= 1 && c <= MaxSide && r <= MaxSide)
+                return Grid(c, r);
+            return Grid(1, 1);
+        }
+
+        public Rectangle CellBounds(int i, Size area)
+        {
+            Rectangle c = Cells[i];
+            return Rectangle.FromLTRB(area.Width * c.Left / Cols, area.Height * c.Top / Rows,
+                area.Width * c.Right / Cols, area.Height * c.Bottom / Rows);
+        }
+    }
+
+    // Holds every tab of the window and shows as many of them as the layout has cells.
+    // A page is only moved / resized / hidden, never given another parent window, so camera plug-ins
+    // keep running (and stay logged in) when tabs are dragged around or the layout changes.
+    class TabGrid : Control
+    {
+        const int Gap = 2; // space around a cell; the frame of the active cell is drawn in it
+
+        readonly List<BrowserTab> list = new List<BrowserTab>();
+        ViewLayout layout = ViewLayout.Grid(1, 1);
+        BrowserTab[] cells = new BrowserTab[1]; // null = empty cell
+        int active;                             // the cell that the address bar and F5 act on
+        bool maximized;                         // only the active cell is shown, the layout is kept
+        bool showHeaders = true;
+
+        public event EventHandler SelectedIndexChanged; // another tab / cell became the active one
+        public event EventHandler TabsChanged;          // tabs added, removed, reordered or moved between cells
+        public event EventHandler LayoutChanged;
+
+        public TabGrid()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.ContainerControl, true);
+            SetStyle(ControlStyles.Selectable, false);
+            BackColor = Theme.GridBack;
+            Font = new Font("Segoe UI", 9F);
+        }
+
+        // ---- tabs, in tab bar order ----
+
+        public IList<BrowserTab> TabPages
+        {
+            get { return list.AsReadOnly(); }
+        }
+
+        public int TabCount
+        {
+            get { return list.Count; }
+        }
+
+        // Null when the active cell is empty.
+        public BrowserTab SelectedTab
+        {
+            get { return cells[active]; }
+            set { Select(value); }
+        }
+
+        public int SelectedIndex
+        {
+            get { return cells[active] == null ? -1 : list.IndexOf(cells[active]); }
+            set { Select(list[value]); }
+        }
+
+        public void Add(BrowserTab tab)
+        {
+            tab.Visible = false;
+            list.Add(tab);
+            Controls.Add(tab);
+            Raise(TabsChanged);
+        }
+
+        // Takes the tab out. A hidden tab fills its cell: the one it had replaced there, else the next in the tab bar.
+        public void Remove(BrowserTab tab)
+        {
+            int index = list.IndexOf(tab);
+            if (index < 0)
+                return;
+            int cell = CellOf(tab);
+            list.RemoveAt(index);
+            foreach (BrowserTab t in list)
+            {
+                if (t.Replaced == tab)
+                    t.Replaced = null;
+            }
+            if (cell >= 0)
+            {
+                BrowserTab next = tab.Replaced;
+                if (next == null || !list.Contains(next) || CellOf(next) >= 0)
+                    next = NextHidden(index);
+                cells[cell] = next;
+                if (next == null && cell == active)
+                {
+                    int filled = Array.FindIndex(cells, delegate(BrowserTab t) { return t != null; });
+                    if (filled >= 0)
+                        active = filled;
+                    else
+                        maximized = false;
+                }
+            }
+            Relayout();
+            Controls.Remove(tab);
+            Raise(TabsChanged);
+            Raise(SelectedIndexChanged);
+        }
+
+        BrowserTab NextHidden(int from)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                BrowserTab t = list[(from + i) % list.Count];
+                if (CellOf(t) < 0)
+                    return t;
+            }
+            return null;
+        }
+
+        // Tab bar order. index = position between the tabs before the move (0 .. TabCount).
+        public void Reorder(BrowserTab tab, int index)
+        {
+            int old = list.IndexOf(tab);
+            if (old < 0)
+                return;
+            if (index > old)
+                index--;
+            list.RemoveAt(old);
+            list.Insert(Math.Max(0, Math.Min(index, list.Count)), tab);
+            Raise(TabsChanged);
+        }
+
+        // ---- cells ----
+
+        public ViewLayout CurrentLayout
+        {
+            get { return layout; }
+        }
+
+        public bool IsMulti
+        {
+            get { return cells.Length > 1; }
+        }
+
+        public bool IsMaximized
+        {
+            get { return maximized; }
+        }
+
+        public bool ShowHeaders
+        {
+            get { return showHeaders; }
+            set { showHeaders = value; Relayout(); }
+        }
+
+        public int CellOf(BrowserTab tab)
+        {
+            return tab == null ? -1 : Array.IndexOf(cells, tab);
+        }
+
+        public BrowserTab TabInCell(int cell)
+        {
+            return cells[cell];
+        }
+
+        public bool IsFull
+        {
+            get { return Array.IndexOf(cells, null) < 0; }
+        }
+
+        public BrowserTab[] SnapshotCells()
+        {
+            return (BrowserTab[])cells.Clone();
+        }
+
+        public void RestoreCells(BrowserTab[] saved)
+        {
+            for (int i = 0; i < cells.Length; i++)
+            {
+                BrowserTab t = i < saved.Length ? saved[i] : null;
+                cells[i] = list.Contains(t) && Array.IndexOf(cells, t, 0, i) < 0 ? t : null;
+            }
+            Relayout();
+            Raise(TabsChanged);
+            Raise(SelectedIndexChanged);
+        }
+
+        // Changes the layout. Tabs on screen keep their order, free cells are filled with the other tabs.
+        public void SetLayout(ViewLayout next, bool fill)
+        {
+            BrowserTab current = SelectedTab;
+            List<BrowserTab> keep = new List<BrowserTab>();
+            foreach (BrowserTab t in cells)
+            {
+                if (t != null)
+                    keep.Add(t);
+            }
+            layout = next;
+            maximized = false;
+            cells = new BrowserTab[next.Cells.Length];
+            for (int i = 0; i < cells.Length && i < keep.Count; i++)
+                cells[i] = keep[i];
+            if (current != null && CellOf(current) < 0)
+                cells[cells.Length - 1] = current; // fewer cells than before: never drop the active one
+            if (fill)
+                FillEmptyCells();
+            active = Math.Max(0, CellOf(current));
+            Relayout();
+            Raise(LayoutChanged);
+            Raise(TabsChanged);
+            Raise(SelectedIndexChanged);
+        }
+
+        void FillEmptyCells()
+        {
+            for (int i = 0; i < cells.Length; i++)
+            {
+                if (cells[i] == null)
+                    cells[i] = NextHidden(0);
+            }
+        }
+
+        // Tab 1 in cell 1, tab 2 in cell 2 ...
+        public void ArrangeInOrder()
+        {
+            BrowserTab current = SelectedTab;
+            Array.Clear(cells, 0, cells.Length);
+            FillEmptyCells();
+            active = Math.Max(0, CellOf(current));
+            Relayout();
+            Raise(TabsChanged);
+            Raise(SelectedIndexChanged);
+        }
+
+        // Makes a tab the active one. If it is not on screen it takes the active cell when that is empty,
+        // else the first empty cell, else it replaces the active tab (which stays open in the tab bar).
+        void Select(BrowserTab tab)
+        {
+            if (tab == null || !list.Contains(tab))
+                return;
+            int cell = CellOf(tab);
+            if (cell < 0)
+            {
+                cell = active;
+                if (cells[cell] != null && !maximized)
+                {
+                    int empty = Array.IndexOf(cells, null);
+                    if (empty >= 0)
+                        cell = empty;
+                }
+            }
+            Place(tab, cell);
+        }
+
+        // Puts a tab in a cell. If both are on screen they swap places.
+        public void Place(BrowserTab tab, int cell)
+        {
+            int from = CellOf(tab);
+            bool moved = from != cell;
+            if (moved)
+            {
+                BrowserTab old = cells[cell];
+                cells[cell] = tab;
+                if (from >= 0)
+                    cells[from] = old;
+                else if (old != null)
+                    tab.Replaced = old;
+            }
+            else if (active == cell)
+            {
+                return;
+            }
+            active = cell;
+            Relayout();
+            if (moved)
+                Raise(TabsChanged);
+            Raise(SelectedIndexChanged);
+        }
+
+        // Single view -> two views side by side; the tab on screen goes to the other side.
+        // Returns the cell for the dropped tab.
+        public int Split(bool left)
+        {
+            BrowserTab current = SelectedTab;
+            SetLayout(ViewLayout.Grid(2, 1), false);
+            cells[0] = left ? null : current;
+            cells[1] = left ? current : null;
+            active = left ? 0 : 1;
+            Relayout();
+            return active;
+        }
+
+        public void FillAfterDrop()
+        {
+            FillEmptyCells();
+            Relayout();
+            Raise(TabsChanged);
+        }
+
+        // The user clicked inside a page or an empty cell. Does not touch the keyboard focus.
+        public void ActivateCell(int cell)
+        {
+            if (cell < 0 || cell >= cells.Length || cell == active)
+                return;
+            active = cell;
+            RefreshFrames();
+            Raise(SelectedIndexChanged);
+        }
+
+        public void ToggleMaximize(BrowserTab tab)
+        {
+            int cell = CellOf(tab);
+            if (cell < 0 || !IsMulti)
+                return;
+            active = cell;
+            maximized = !maximized;
+            Relayout();
+            Raise(SelectedIndexChanged);
+        }
+
+        public int CellAt(Point p)
+        {
+            if (!ClientRectangle.Contains(p))
+                return -1;
+            if (maximized)
+                return active;
+            for (int i = 0; i < cells.Length; i++)
+            {
+                if (layout.CellBounds(i, ClientSize).Contains(p))
+                    return i;
+            }
+            return -1;
+        }
+
+        public Rectangle CellRect(int cell)
+        {
+            return maximized ? ClientRectangle : layout.CellBounds(cell, ClientSize);
+        }
+
+        // ---- drawing ----
+
+        void Raise(EventHandler handler)
+        {
+            if (handler != null)
+                handler(this, EventArgs.Empty);
+        }
+
+        void Relayout()
+        {
+            if (Width <= 0 || Height <= 0)
+                return; // minimized
+            bool hadFocus = ContainsFocus;
+            SuspendLayout();
+            // Show first, hide after, so the page area never flashes empty.
+            for (int i = 0; i < cells.Length; i++)
+            {
+                BrowserTab t = cells[i];
+                if (t == null || (maximized && i != active))
+                    continue;
+                Rectangle r = CellRect(i);
+                if (IsMulti && showHeaders)
+                    r.Inflate(-Gap, -Gap);
+                t.Header.Visible = IsMulti && showHeaders;
+                t.Bounds = new Rectangle(r.X, r.Y, Math.Max(0, r.Width), Math.Max(0, r.Height));
+                t.Visible = true;
+            }
+            // Move the focus before the old page is hidden, else it would jump to the address box.
+            if (hadFocus && SelectedTab != null && !SelectedTab.ContainsFocus)
+                SelectedTab.Browser.Focus();
+            foreach (BrowserTab t in list)
+            {
+                int cell = CellOf(t);
+                if (cell < 0 || (maximized && cell != active))
+                    t.Visible = false;
+            }
+            ResumeLayout(true);
+            RefreshFrames();
+        }
+
+        void RefreshFrames()
+        {
+            for (int i = 0; i < cells.Length; i++)
+            {
+                if (cells[i] != null)
+                    cells[i].Header.SetState(i == active, maximized);
+            }
+            Invalidate();
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            if (cells != null)
+                Relayout();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            if (!IsMulti)
+                return;
+            for (int i = 0; i < cells.Length; i++)
+            {
+                if (maximized && i != active)
+                    continue;
+                Rectangle r = CellRect(i);
+                if (cells[i] == null)
+                {
+                    using (Pen p = new Pen(Theme.GridLine))
+                        g.DrawRectangle(p, r.X + 1, r.Y + 1, r.Width - 3, r.Height - 3);
+                    TextRenderer.DrawText(g, "ลากแท็บหรือกล้องมาวางที่นี่", Font, Rectangle.Inflate(r, -8, -8), Theme.GridText,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
+                }
+                if (i == active && showHeaders)
+                {
+                    using (SolidBrush b = new SolidBrush(Theme.Accent))
+                    {
+                        g.FillRectangle(b, r.X, r.Y, r.Width, Gap);
+                        g.FillRectangle(b, r.X, r.Bottom - Gap, r.Width, Gap);
+                        g.FillRectangle(b, r.X, r.Y, Gap, r.Height);
+                        g.FillRectangle(b, r.Right - Gap, r.Y, Gap, r.Height);
+                    }
+                }
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            ActivateCell(CellAt(e.Location)); // only empty cells: pages cover the others
+        }
+    }
+
+    // Title strip of a page while several are on screen. It is the drag handle: mouse moves over
+    // the page itself go to the IE engine and the camera plug-in.
+    class CellHeader : Control
+    {
+        const int ButtonSize = 18;
+
+        readonly BrowserTab tab;
+        bool active, maximized;
+        int hot; // 0 = none, 1 = maximize, 2 = close
+        int pressed;
+
+        public DragSource Drag;
+        public event EventHandler ActivateRequested, MaximizeRequested, CloseRequested;
+        public event MouseEventHandler MenuRequested;
+
+        public CellHeader(BrowserTab tab)
+        {
+            this.tab = tab;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.Selectable, false);
+            Dock = DockStyle.Top;
+            Height = 24;
+            Font = new Font("Segoe UI", 9F);
+            Visible = false;
+            tab.TextChanged += delegate { Invalidate(); };
+        }
+
+        public void SetState(bool active, bool maximized)
+        {
+            if (this.active == active && this.maximized == maximized)
+                return;
+            this.active = active;
+            this.maximized = maximized;
+            Invalidate();
+        }
+
+        Rectangle ButtonRect(int button)
+        {
+            return new Rectangle(Width - (3 - button) * (ButtonSize + 3) - 1, (Height - ButtonSize) / 2, ButtonSize, ButtonSize);
+        }
+
+        int ButtonAt(Point p)
+        {
+            return ButtonRect(1).Contains(p) ? 1 : ButtonRect(2).Contains(p) ? 2 : 0;
+        }
+
+        public bool IsDragArea(Point p)
+        {
+            return ButtonAt(p) == 0;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(active ? Theme.Accent : Theme.GridHeader);
+            for (int b = 1; b <= 2; b++)
+            {
+                Rectangle r = ButtonRect(b);
+                if (hot == b)
+                    Theme.FillRound(g, Color.FromArgb(70, 255, 255, 255), r, 4f);
+                Glyphs.Draw(g, b == 2 ? Glyph.Close : maximized ? Glyph.Restore : Glyph.Maximize, r, Color.White, 12f);
+            }
+            Rectangle text = Rectangle.FromLTRB(8, 0, Math.Max(9, ButtonRect(1).X - 4), Height);
+            TextRenderer.DrawText(g, tab.Text, Font, text, Color.White, TextFormatFlags.Left | TextFormatFlags.VerticalCenter
+                | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        void SetHot(int value)
+        {
+            if (hot == value)
+                return;
+            hot = value;
+            Invalidate();
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            SetHot(ButtonAt(e.Location));
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            SetHot(0);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            pressed = e.Button == MouseButtons.Left ? ButtonAt(e.Location) : 0;
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (Drag != null && Drag.WasDrag)
+                return;
+            int button = ButtonAt(e.Location);
+            int was = pressed;
+            pressed = 0;
+            if (!ClientRectangle.Contains(e.Location))
+                return;
+            if (e.Button == MouseButtons.Right)
+            {
+                if (MenuRequested != null)
+                    MenuRequested(this, e);
+            }
+            else if (e.Button == MouseButtons.Middle || (e.Button == MouseButtons.Left && button == 2 && was == 2))
+            {
+                Raise(CloseRequested);
+            }
+            else if (e.Button == MouseButtons.Left && button == 1 && was == 1)
+            {
+                Raise(MaximizeRequested);
+            }
+            else if (e.Button == MouseButtons.Left && button == 0 && was == 0)
+            {
+                Raise(ActivateRequested);
+            }
+        }
+
+        protected override void OnMouseDoubleClick(MouseEventArgs e)
+        {
+            base.OnMouseDoubleClick(e);
+            if (e.Button == MouseButtons.Left && ButtonAt(e.Location) == 0)
+                Raise(MaximizeRequested);
+        }
+
+        void Raise(EventHandler handler)
+        {
+            if (handler != null)
+                handler(this, EventArgs.Empty);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Drag & drop of tabs and cameras
+    // ------------------------------------------------------------------------------------------
+
+    // What is being dragged: an open tab, or a camera from the camera list (Tab = null).
+    class DragItem
+    {
+        public BrowserTab Tab;
+        public string Url;
+        public string Name;
+    }
+
+    // Lets a control start a drag. Uses mouse capture, not OLE drag & drop: the IE engine and the
+    // camera plug-ins have drop targets of their own and would swallow an OLE drag over a page.
+    class DragSource
+    {
+        readonly Control control;
+        readonly Func<Point, DragItem> pick;
+        readonly MainForm form;
+        Point start;
+        Point last; // screen position the drop marker was last shown for
+        DragItem item;
+        bool dragging;
+
+        // True from the start of a drag until the next mouse press (so the release is not taken for a click).
+        public bool WasDrag { get; private set; }
+
+        public DragSource(Control control, MainForm form, Func<Point, DragItem> pick)
+        {
+            this.control = control;
+            this.form = form;
+            this.pick = pick;
+            control.MouseDown += OnDown;
+            control.MouseMove += OnMove;
+            control.MouseUp += OnUp;
+            control.MouseCaptureChanged += OnCaptureChanged;
+        }
+
+        void OnDown(object sender, MouseEventArgs e)
+        {
+            if (dragging)
+            {
+                Cancel(); // another button pressed while dragging
+                return;
+            }
+            WasDrag = false;
+            start = e.Location;
+            item = e.Button == MouseButtons.Left ? pick(e.Location) : null;
+        }
+
+        void OnMove(object sender, MouseEventArgs e)
+        {
+            if (item == null || (e.Button & MouseButtons.Left) == 0)
+                return;
+            if (!dragging)
+            {
+                Size d = SystemInformation.DragSize;
+                if (Math.Abs(e.X - start.X) <= d.Width && Math.Abs(e.Y - start.Y) <= d.Height)
+                    return;
+                dragging = true;
+                WasDrag = true;
+                control.Capture = true;
+                form.BeginDrag(this);
+            }
+            last = control.PointToScreen(e.Location);
+            control.Cursor = form.DragTo(item, last) ? Cursors.SizeAll : Cursors.No;
+        }
+
+        void OnUp(object sender, MouseEventArgs e)
+        {
+            if (!dragging || e.Button != MouseButtons.Left)
+                return;
+            DragItem dropped = item;
+            Cancel();
+            form.DropItem(dropped, last); // exactly where the marker was
+        }
+
+        void OnCaptureChanged(object sender, EventArgs e)
+        {
+            // Lost to another window (Alt+Tab, a message box). After a normal release OnUp has already run.
+            if (dragging && !control.Capture)
+                Cancel();
+        }
+
+        public void Cancel()
+        {
+            if (!dragging)
+                return;
+            dragging = false;
+            item = null;
+            control.Cursor = Cursors.Default;
+            form.EndDrag();
+        }
+    }
+
+    // Translucent marker over the cell a drag would drop into. A window of its own, because it has to
+    // appear on top of the camera plug-in windows. Mouse input goes through it.
+    class DropMarker : Form
+    {
+        string label = "";
+
+        public DropMarker()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Theme.Accent;
+            Opacity = 0.55;
+            Font = new Font("Segoe UI", 12F, FontStyle.Bold);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x08000000 | 0x80 | 0x20; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT
+                return cp;
+            }
+        }
+
+        public void ShowAt(Form owner, Rectangle screenBounds, string text)
+        {
+            if (label != text)
+            {
+                label = text;
+                Invalidate();
+            }
+            if (Bounds != screenBounds)
+                Bounds = screenBounds;
+            if (!Visible)
+                Show(owner);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(BackColor);
+            using (Pen p = new Pen(Color.White, 2f))
+                e.Graphics.DrawRectangle(p, 3, 3, Width - 7, Height - 7);
+            TextRenderer.DrawText(e.Graphics, label, Font, Rectangle.Inflate(ClientRectangle, -10, -10), Color.White,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    // Camera list on the right (the favorites): drag a camera into a cell, or double-click to open it.
+    class CameraPanel : ScrollableControl
+    {
+        const int HeaderHeight = 30, ItemHeight = 28;
+
+        List<KeyValuePair<string, string>> cameras = new List<KeyValuePair<string, string>>();
+        HashSet<string> open = new HashSet<string>();
+        int hover = -1;
+
+        public DragSource Drag;
+        public event Action<string> OpenRequested;
+
+        public CameraPanel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.Selectable, false);
+            Dock = DockStyle.Right;
+            Width = 200;
+            BackColor = Theme.Toolbar;
+            Font = new Font("Segoe UI", 9F);
+            AutoScroll = true;
+        }
+
+        public void SetCameras(List<KeyValuePair<string, string>> list)
+        {
+            cameras = list;
+            AutoScrollMinSize = new Size(0, HeaderHeight + cameras.Count * ItemHeight + 8);
+            hover = -1;
+            Invalidate();
+        }
+
+        // Device keys of the cameras that are open in this window (shown with a green dot).
+        public void SetOpen(HashSet<string> keys)
+        {
+            if (open.SetEquals(keys))
+                return;
+            open = keys;
+            Invalidate();
+        }
+
+        int ItemAt(Point p)
+        {
+            int y = p.Y - AutoScrollPosition.Y - HeaderHeight;
+            int i = y < 0 ? -1 : y / ItemHeight;
+            return i < cameras.Count && p.X >= 0 && p.X < ClientSize.Width ? i : -1;
+        }
+
+        public DragItem ItemForDrag(Point p)
+        {
+            int i = ItemAt(p);
+            if (i < 0)
+                return null;
+            DragItem item = new DragItem();
+            item.Name = cameras[i].Key;
+            item.Url = Setup.NormalizeAddress(cameras[i].Value);
+            return item;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine
+                | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+            int top = AutoScrollPosition.Y, w = ClientSize.Width;
+            using (Font bold = new Font(Font, FontStyle.Bold))
+                TextRenderer.DrawText(g, "กล้อง", bold, new Rectangle(12, top, w - 16, HeaderHeight), Theme.Ink, flags);
+            for (int i = 0; i < cameras.Count; i++)
+            {
+                Rectangle r = new Rectangle(6, top + HeaderHeight + i * ItemHeight, w - 12, ItemHeight);
+                if (i == hover)
+                    Theme.FillRound(g, Theme.ButtonHover, Rectangle.Inflate(r, 0, -1), 6f);
+                bool isOpen = open.Contains(Favorites.DeviceKey(cameras[i].Value));
+                Glyphs.Draw(g, Glyph.Camera, new Rectangle(r.X + 6, r.Y, 18, r.Height), isOpen ? Theme.Online : Theme.InkSecondary, 16f);
+                TextRenderer.DrawText(g, cameras[i].Key, Font, Rectangle.FromLTRB(r.X + 30, r.Y, r.Right - 4, r.Bottom), Theme.Ink, flags);
+            }
+            if (cameras.Count == 0)
+                TextRenderer.DrawText(g, "ยังไม่มีกล้อง\r\nเปิดหน้ากล้องแล้วกด ★ → เพิ่มหน้านี้ในรายการโปรด", Font,
+                    new Rectangle(12, HeaderHeight + 4, w - 24, 90), Theme.InkSecondary, TextFormatFlags.Left | TextFormatFlags.WordBreak);
+            using (Pen p = new Pen(Theme.Hairline))
+                g.DrawLine(p, 0, 0, 0, Height);
+        }
+
+        void SetHover(int i)
+        {
+            if (hover == i)
+                return;
+            hover = i;
+            Invalidate();
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            SetHover(ItemAt(e.Location));
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            SetHover(-1);
+        }
+
+        protected override void OnMouseDoubleClick(MouseEventArgs e)
+        {
+            base.OnMouseDoubleClick(e);
+            DragItem item = e.Button == MouseButtons.Left ? ItemForDrag(e.Location) : null;
+            if (item != null && OpenRequested != null)
+                OpenRequested(item.Url);
+        }
+    }
+
+    // Button of the layout bar: a small picture of the layout, with the number of cells on dense ones.
+    class LayoutButton : ToolStripButton
+    {
+        public readonly ViewLayout View;
+
+        public LayoutButton(string id, string tip, EventHandler onClick)
+        {
+            View = ViewLayout.Parse(id);
+            DisplayStyle = ToolStripItemDisplayStyle.None;
+            AutoSize = false;
+            Size = new Size(34, 26);
+            Margin = new Padding(1, 3, 1, 3);
+            ToolTipText = tip;
+            AccessibleName = tip;
+            Click += onClick;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Graphics g = e.Graphics;
+            Rectangle box = new Rectangle((Width - 22) / 2, (Height - 16) / 2, 22, 16);
+            Color ink = Checked ? Theme.Accent : Theme.Icon;
+            bool dense = View.Cells.Length > 9;
+            using (Pen p = new Pen(ink))
+            {
+                g.DrawRectangle(p, box);
+                if (!dense)
+                {
+                    for (int i = 1; i < View.Cells.Length; i++)
+                    {
+                        Rectangle c = View.CellBounds(i, box.Size);
+                        c.Offset(box.Location);
+                        g.DrawRectangle(p, c);
+                    }
+                }
+            }
+            if (dense)
+            {
+                using (Font f = new Font("Segoe UI", 8F, FontStyle.Bold))
+                    TextRenderer.DrawText(g, View.Cells.Length.ToString(), f, box, ink,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
     // Main window
     // ------------------------------------------------------------------------------------------
-    class MainForm : Form
+    class MainForm : Form, IMessageFilter
     {
         readonly List<string> initialUrls;
         readonly string pendingUrl;
+        readonly SavedWindow saved;
 
         readonly ToolStrip toolStrip;
         readonly ToolStripButton btnBack, btnForward, btnRefresh, btnHome, btnNewTab;
         readonly AddressBox txtAddress;
         readonly ToolStripDropDownButton ddFavorites, ddMenu;
-        readonly TabControl tabs;
+        readonly TabGrid tabs;
         readonly TabBar tabBar;
+        readonly CameraPanel cameraPanel;
+        readonly ToolStripButton btnCameraList;
+        readonly List<LayoutButton> layoutButtons = new List<LayoutButton>();
+        bool cameraListWanted, cameraListChosen; // chosen: the user has shown or hidden it in this window
+        DragSource activeDrag;
+        DropMarker dropMarker;
         readonly StatusStrip statusStrip;
         readonly ToolStripStatusLabel lblStatus;
         readonly ContextMenuStrip tabMenu;
         BrowserTab tabMenuTarget;
+        BrowserTab addressTab; // tab the address box was last filled for
 
         bool fullScreen;
         FormWindowState stateBeforeFullScreen;
 
         // initialUrls: tabs to open (empty = one blank tab). pendingUrl: opened/selected after them.
-        public MainForm(List<string> initialUrls, string pendingUrl)
+        // saved: layout to restore (may be null).
+        public MainForm(List<string> initialUrls, string pendingUrl, SavedWindow saved)
         {
             this.initialUrls = initialUrls ?? new List<string>();
             this.pendingUrl = pendingUrl ?? "";
+            this.saved = saved;
 
             Text = Program.AppName;
             Font = new Font("Segoe UI", 9F);
@@ -1010,19 +1972,27 @@ namespace IEViewer
             toolStrip.Items.AddRange(new ToolStripItem[] {
                 btnBack, btnForward, btnHome, txtAddress, btnRefresh, ddFavorites, btnNewTab, ddMenu });
 
-            tabs = new TablessTabControl();
+            tabs = new TabGrid();
             tabs.Dock = DockStyle.Fill;
             tabs.SelectedIndexChanged += delegate { UpdateChrome(); };
+            tabs.TabsChanged += delegate { UpdateOpenCameras(); };
+            tabs.LayoutChanged += delegate { OnLayoutChanged(); };
+
+            cameraPanel = new CameraPanel();
+            cameraPanel.Visible = false;
+            cameraPanel.OpenRequested += delegate(string url) { OpenOrSwitch(url); };
+            cameraPanel.Drag = new DragSource(cameraPanel, this, cameraPanel.ItemForDrag);
 
             // Safari-style tab bar; wraps onto more rows when many cameras are open.
             tabBar = new TabBar(tabs);
-            tabBar.CloseRequested += delegate(object s, TabBarEventArgs e) { CloseTab(e.Page as BrowserTab); };
+            tabBar.CloseRequested += delegate(object s, TabBarEventArgs e) { CloseTab(e.Page); };
             tabBar.MenuRequested += delegate(object s, TabBarEventArgs e)
             {
-                tabMenuTarget = e.Page as BrowserTab;
+                tabMenuTarget = e.Page;
                 tabMenu.Show(tabBar, e.Location);
             };
             tabBar.NewTabRequested += delegate { NewBlankTab(); };
+            tabBar.Drag = new DragSource(tabBar, this, tabBar.ItemForDrag);
 
             tabMenu = new ContextMenuStrip();
             tabMenu.Renderer = Theme.Renderer;
@@ -1041,17 +2011,269 @@ namespace IEViewer
             statusStrip = new StatusStrip();
             statusStrip.Renderer = Theme.Renderer;
             statusStrip.SizingGrip = false;
+            statusStrip.AutoSize = false;
+            statusStrip.Height = 34;
             statusStrip.Padding = new Padding(8, 0, 8, 0);
             lblStatus = new ToolStripStatusLabel();
             lblStatus.Spring = true;
             lblStatus.TextAlign = ContentAlignment.MiddleLeft;
+            statusStrip.ShowItemToolTips = true;
             statusStrip.Items.Add(lblStatus);
+
+            // Layout bar in the middle of the status bar, like SmartPSS.
+            AddLayoutButton("1x1", "1 ช่อง");
+            AddLayoutButton("2x2", "4 ช่อง");
+            AddLayoutButton("1+5", "6 ช่อง (ใหญ่ 1 เล็ก 5)");
+            AddLayoutButton("1+7", "8 ช่อง (ใหญ่ 1 เล็ก 7)");
+            AddLayoutButton("3x3", "9 ช่อง");
+            AddLayoutButton("4x4", "16 ช่อง");
+            AddLayoutButton("5x5", "25 ช่อง");
+            AddLayoutButton("6x6", "36 ช่อง");
+            AddLayoutButton("8x8", "64 ช่อง");
+            GlyphDropDownButton ddCustom = new GlyphDropDownButton(Glyph.Pencil, "จัดหน้าจอแบบอื่น");
+            ddCustom.DropDownItems.Add(MenuItem("2 ช่อง ซ้าย / ขวา", null, delegate { SetLayout("2x1"); }));
+            ddCustom.DropDownItems.Add(MenuItem("2 ช่อง บน / ล่าง", null, delegate { SetLayout("1x2"); }));
+            ddCustom.DropDownItems.Add(MenuItem("3 ช่อง เรียงแนวนอน", null, delegate { SetLayout("3x1"); }));
+            ddCustom.DropDownItems.Add(MenuItem("6 ช่อง (3 x 2)", null, delegate { SetLayout("3x2"); }));
+            ddCustom.DropDownItems.Add(MenuItem("8 ช่อง (4 x 2)", null, delegate { SetLayout("4x2"); }));
+            ddCustom.DropDownItems.Add(MenuItem("12 ช่อง (4 x 3)", null, delegate { SetLayout("4x3"); }));
+            ddCustom.DropDownItems.Add(MenuItem("กำหนดเอง…", null, delegate { AskLayout(); }));
+            ddCustom.DropDownItems.Add(new ToolStripSeparator());
+            ddCustom.DropDownItems.Add(MenuItem("เรียงแท็บลงช่องตามลำดับ", null, delegate { tabs.ArrangeInOrder(); }));
+            AddBarItem(ddCustom);
+            AddBarItem(new GlyphButton(Glyph.FullScreen, "เต็มจอ (F11)", delegate { ToggleFullScreen(); }));
+            btnCameraList = new GlyphButton(Glyph.Camera, "แสดง / ซ่อนรายชื่อกล้อง", delegate
+            {
+                cameraListChosen = true;
+                ShowCameraList(!cameraListWanted);
+            });
+            AddBarItem(btnCameraList);
+            ToolStripStatusLabel right = new ToolStripStatusLabel(); // same width as lblStatus: keeps the buttons centred
+            right.Spring = true;
+            statusStrip.Items.Add(right);
+            layoutButtons[0].Checked = true;
 
             // Fill control first, docked bars after it (the last one added ends up outermost).
             Controls.Add(tabs);
+            Controls.Add(cameraPanel);
             Controls.Add(tabBar);
             Controls.Add(toolStrip);
             Controls.Add(statusStrip);
+
+            Application.AddMessageFilter(this);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Application.RemoveMessageFilter(this);
+                if (dropMarker != null)
+                    dropMarker.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        protected override void OnActivated(EventArgs e)
+        {
+            base.OnActivated(e);
+            if (cameraListWanted)
+                cameraPanel.SetCameras(Favorites.Load()); // may have been edited in Notepad
+        }
+
+        // ---------------- several tabs on screen ----------------
+
+        void AddBarItem(ToolStripItem item)
+        {
+            item.Size = new Size(34, 26);
+            item.Margin = new Padding(1, 3, 1, 3);
+            statusStrip.Items.Add(item);
+        }
+
+        void AddLayoutButton(string id, string tip)
+        {
+            LayoutButton b = new LayoutButton(id, tip, delegate { SetLayout(id); });
+            layoutButtons.Add(b);
+            AddBarItem(b);
+        }
+
+        void SetLayout(string id)
+        {
+            tabs.SetLayout(ViewLayout.Parse(id), true);
+        }
+
+        void AskLayout()
+        {
+            string text = InputDialog.Ask(this, "จัดหน้าจอ", "จำนวนช่อง แนวนอน x แนวตั้ง (สูงสุด 8x8) เช่น 3x2:", tabs.CurrentLayout.Cols + "x" + tabs.CurrentLayout.Rows);
+            if (text == null)
+                return;
+            text = text.Trim().ToLowerInvariant().Replace(" ", "").Replace("*", "x").Replace("\u00D7", "x");
+            if (ViewLayout.Parse(text).Id != text)
+            {
+                MessageBox.Show(this, "ใส่เป็นรูปแบบ 3x2 โดยแต่ละด้านไม่เกิน " + ViewLayout.MaxSide, Program.AppName);
+                return;
+            }
+            SetLayout(text);
+        }
+
+        void OnLayoutChanged()
+        {
+            foreach (LayoutButton b in layoutButtons)
+                b.Checked = b.View.Id == tabs.CurrentLayout.Id;
+            if (tabs.IsMulti && !cameraListChosen && !cameraListWanted)
+                ShowCameraList(true); // cameras to drag into the cells
+        }
+
+        void ShowCameraList(bool show)
+        {
+            cameraListWanted = show;
+            btnCameraList.Checked = show;
+            if (show)
+                cameraPanel.SetCameras(Favorites.Load());
+            cameraPanel.Visible = show && !fullScreen;
+        }
+
+        void UpdateOpenCameras()
+        {
+            HashSet<string> keys = new HashSet<string>();
+            foreach (BrowserTab tab in tabs.TabPages)
+                keys.Add(Favorites.DeviceKey(tab.EffectiveUrl));
+            cameraPanel.SetOpen(keys);
+        }
+
+        // Sees every mouse press before the page does: a click inside a page makes its cell the active one.
+        public bool PreFilterMessage(ref Message m)
+        {
+            const int WM_KEYDOWN = 0x100, WM_LBUTTONDOWN = 0x201, WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207;
+            if (m.Msg == WM_KEYDOWN && activeDrag != null && (Keys)(int)m.WParam == Keys.Escape)
+            {
+                activeDrag.Cancel();
+                return true;
+            }
+            if ((m.Msg == WM_LBUTTONDOWN || m.Msg == WM_RBUTTONDOWN || m.Msg == WM_MBUTTONDOWN) && tabs.IsMulti)
+            {
+                Control c = Control.FromChildHandle(m.HWnd);
+                if (c is CellHeader)
+                    return false; // handles its own clicks (and drags)
+                while (c != null && !(c is BrowserTab))
+                    c = c.Parent;
+                if (c != null)
+                    tabs.ActivateCell(tabs.CellOf((BrowserTab)c));
+            }
+            return false;
+        }
+
+        // ---------------- drag & drop ----------------
+
+        class DropTarget
+        {
+            public int TabIndex = -1; // position in the tab bar, or
+            public int Cell = -1;     // cell of the page area
+            public bool Split, Left;  // single view: becomes two views, dropped on the left / right side
+        }
+
+        // Where the item would land at this point of the screen, or null.
+        DropTarget TargetAt(DragItem item, Point screen)
+        {
+            DropTarget t = new DropTarget();
+            Point p = tabBar.PointToClient(screen);
+            if (tabBar.Visible && tabBar.ClientRectangle.Contains(p))
+            {
+                t.TabIndex = tabBar.InsertIndexAt(p);
+                return t;
+            }
+            p = tabs.PointToClient(screen);
+            t.Cell = tabs.CellAt(p);
+            if (t.Cell < 0)
+                return null;
+            BrowserTab shown = tabs.TabInCell(t.Cell);
+            if (!tabs.IsMulti && shown != null && !shown.IsBlank)
+            {
+                if (item.Tab != null && tabs.TabCount < 2)
+                    return null; // nothing to put next to it
+                t.Split = true;
+                t.Left = p.X < tabs.Width / 2;
+            }
+            return t;
+        }
+
+        internal void BeginDrag(DragSource source)
+        {
+            activeDrag = source;
+        }
+
+        // Shows where the item would land. Returns false if it cannot be dropped here.
+        internal bool DragTo(DragItem item, Point screen)
+        {
+            DropTarget t = TargetAt(item, screen);
+            tabBar.SetDropIndex(t != null ? t.TabIndex : -1);
+            if (t == null || t.Cell < 0)
+            {
+                if (dropMarker != null)
+                    dropMarker.Hide();
+                return t != null;
+            }
+            Rectangle r = tabs.CellRect(t.Cell);
+            if (t.Split)
+                r = new Rectangle(t.Left ? 0 : tabs.Width / 2, 0, tabs.Width / 2, tabs.Height);
+            if (dropMarker == null)
+                dropMarker = new DropMarker();
+            dropMarker.ShowAt(this, tabs.RectangleToScreen(r), item.Name);
+            return true;
+        }
+
+        internal void EndDrag()
+        {
+            activeDrag = null;
+            tabBar.SetDropIndex(-1);
+            if (dropMarker != null)
+                dropMarker.Hide();
+        }
+
+        internal void DropItem(DragItem item, Point screen)
+        {
+            DropTarget t = TargetAt(item, screen);
+            if (t == null || (item.Tab != null && !tabs.TabPages.Contains(item.Tab)))
+                return; // not a drop area, or the tab was closed meanwhile
+
+            BrowserTab tab = item.Tab;
+            if (tab == null)
+            {
+                tab = FindTabFor(item.Url);
+                MainForm owner;
+                BrowserTab elsewhere = WindowManager.FindTab(item.Url, out owner);
+                if (tab == null && elsewhere != null)
+                {
+                    owner.ShowTab(elsewhere); // one tab per camera, as when it is picked from the favorites
+                    return;
+                }
+            }
+
+            if (t.TabIndex >= 0)
+            {
+                if (tab == null)
+                    tab = NewTab(item.Url, true);
+                tabs.Reorder(tab, t.TabIndex);
+                return;
+            }
+
+            int cell = t.Split ? tabs.Split(t.Left) : t.Cell;
+            BrowserTab there = tabs.TabInCell(cell);
+            if (tab != null)
+            {
+                tabs.Place(tab, cell);
+            }
+            else if (there != null && there.IsBlank)
+            {
+                Navigate(there, item.Url);
+                tabs.Place(there, cell);
+            }
+            else
+            {
+                NewTab(item.Url, true, cell);
+            }
+            if (t.Split)
+                tabs.FillAfterDrop();
         }
 
         void BuildMainMenu()
@@ -1061,6 +2283,9 @@ namespace IEViewer
             m.Add(MenuItem("แท็บใหม่", "Ctrl+T", delegate { NewBlankTab(); }));
             m.Add(MenuItem("ปิดแท็บ", "Ctrl+W", delegate { if (CurrentTab != null) CloseTab(CurrentTab); }));
             m.Add(MenuItem("โหลดใหม่ทุกแท็บ", "Ctrl+Shift+R", delegate { RefreshAllTabs(); }));
+            m.Add(new ToolStripSeparator());
+            m.Add(MenuItem("ดู 4 แท็บพร้อมกันในหน้าต่างเดียว", null, delegate { SetLayout("2x2"); }));
+            m.Add(MenuItem("ดูทีละแท็บ", null, delegate { SetLayout("1x1"); }));
             m.Add(new ToolStripSeparator());
             m.Add(MenuItem("หน้าต่างใหม่", null, delegate { WindowManager.Open(null, null, this, ""); }));
             m.Add(MenuItem("จัดเรียงหน้าต่างทั้งหมดให้เต็มจอ", null, delegate { WindowManager.Arrange(); }));
@@ -1087,11 +2312,30 @@ namespace IEViewer
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
+            if (saved != null)
+            {
+                cameraListChosen = saved.CameraList != (saved.Layout != "1x1"); // differs from the default
+                ShowCameraList(saved.CameraList);
+                SetLayout(saved.Layout);
+            }
             foreach (string url in initialUrls)
                 NewTab(url, true); // select each once so its browser is created and starts loading
+            if (saved != null && saved.Cells.Count > 0)
+            {
+                BrowserTab[] cells = new BrowserTab[saved.Cells.Count];
+                for (int i = 0; i < cells.Length; i++)
+                {
+                    int index = saved.Cells[i];
+                    cells[i] = index >= 0 && index < tabs.TabCount ? tabs.TabPages[index] : null;
+                }
+                tabs.RestoreCells(cells);
+                tabs.ActivateCell(0);
+                if (!tabs.IsMulti && CurrentTab == null && tabs.TabCount > 0)
+                    tabs.SelectedIndex = 0; // the tab on screen was a blank one, which is not saved
+            }
             if (pendingUrl.Length > 0)
                 OpenOrSwitch(pendingUrl);
-            else if (tabs.TabCount > 0)
+            else if (tabs.TabCount > 0 && (saved == null || saved.Cells.Count == 0))
                 tabs.SelectedIndex = 0;
             LayoutAddressBox();
             if (tabs.TabCount == 0)
@@ -1102,12 +2346,19 @@ namespace IEViewer
         internal SavedWindow ToSavedWindow()
         {
             SavedWindow w = new SavedWindow();
-            foreach (TabPage page in tabs.TabPages)
+            List<BrowserTab> savedTabs = new List<BrowserTab>();
+            foreach (BrowserTab tab in tabs.TabPages)
             {
-                BrowserTab tab = page as BrowserTab;
-                if (tab != null && !tab.IsBlank && Favorites.DeviceKey(tab.EffectiveUrl).Length > 0)
+                if (!tab.IsBlank && Favorites.DeviceKey(tab.EffectiveUrl).Length > 0)
+                {
                     w.Urls.Add(tab.EffectiveUrl.ToString());
+                    savedTabs.Add(tab);
+                }
             }
+            w.Layout = tabs.CurrentLayout.Id;
+            foreach (BrowserTab tab in tabs.SnapshotCells())
+                w.Cells.Add(savedTabs.IndexOf(tab));
+            w.CameraList = cameraListWanted;
             w.Maximized = fullScreen || WindowState == FormWindowState.Maximized;
             w.Bounds = WindowState == FormWindowState.Normal && !fullScreen ? Bounds : RestoreBounds;
             if (fullScreen && WindowState == FormWindowState.Maximized && stateBeforeFullScreen == FormWindowState.Normal)
@@ -1161,10 +2412,11 @@ namespace IEViewer
 
         BrowserTab CurrentTab
         {
-            get { return tabs.SelectedTab as BrowserTab; }
+            get { return tabs.SelectedTab; }
         }
 
-        BrowserTab NewTab(string url, bool select)
+        // cell: show it in this cell (default: see TabGrid.Select).
+        BrowserTab NewTab(string url, bool select, int cell = -1)
         {
             BrowserTab tab = new BrowserTab();
             ExtendedWebBrowser wb = tab.Browser;
@@ -1196,8 +2448,28 @@ namespace IEViewer
                 BeginInvoke(new Action(delegate { CloseTab(tab); }));
             };
 
-            tabs.TabPages.Add(tab);
-            if (select)
+            tab.Header.ActivateRequested += delegate { tabs.SelectedTab = tab; wb.Focus(); };
+            tab.Header.MaximizeRequested += delegate { tabs.ToggleMaximize(tab); };
+            tab.Header.CloseRequested += delegate { BeginInvoke(new Action(delegate { CloseTab(tab); })); };
+            tab.Header.MenuRequested += delegate(object s, MouseEventArgs e)
+            {
+                tabMenuTarget = tab;
+                tabMenu.Show(tab.Header, e.Location);
+            };
+            tab.Header.Drag = new DragSource(tab.Header, this, delegate(Point p)
+            {
+                if (!tab.Header.IsDragArea(p))
+                    return null;
+                DragItem item = new DragItem();
+                item.Tab = tab;
+                item.Name = tab.Text;
+                return item;
+            });
+
+            tabs.Add(tab);
+            if (cell >= 0)
+                tabs.Place(tab, cell);
+            else if (select)
                 tabs.SelectedTab = tab;
             Navigate(tab, string.IsNullOrEmpty(url) ? "about:blank" : url);
             UpdateChrome();
@@ -1215,28 +2487,21 @@ namespace IEViewer
         {
             if (tab == null || !tabs.TabPages.Contains(tab))
                 return;
-            int index = tabs.TabPages.IndexOf(tab);
-            tabs.TabPages.Remove(tab);
+            tabs.Remove(tab); // also picks the tab to show instead
             try { tab.Browser.Dispose(); }
             catch (Exception) { }
             tab.Dispose();
 
-            if (tabs.TabPages.Count == 0)
-            {
+            if (tabs.TabCount == 0)
                 Close();
-                return;
-            }
-            tabs.SelectedIndex = Math.Min(index, tabs.TabPages.Count - 1);
-            UpdateChrome();
         }
 
         void CloseOtherTabs(BrowserTab keep)
         {
             List<BrowserTab> others = new List<BrowserTab>();
-            foreach (TabPage page in tabs.TabPages)
+            foreach (BrowserTab tab in tabs.TabPages)
             {
-                BrowserTab tab = page as BrowserTab;
-                if (tab != null && tab != keep)
+                if (tab != keep)
                     others.Add(tab);
             }
             foreach (BrowserTab tab in others)
@@ -1245,10 +2510,9 @@ namespace IEViewer
 
         void RefreshAllTabs()
         {
-            foreach (TabPage page in tabs.TabPages)
+            foreach (BrowserTab tab in tabs.TabPages)
             {
-                BrowserTab tab = page as BrowserTab;
-                if (tab != null && !tab.IsBlank)
+                if (!tab.IsBlank)
                 {
                     try { tab.Browser.Refresh(); }
                     catch (Exception) { }
@@ -1262,10 +2526,9 @@ namespace IEViewer
             string key = Favorites.DeviceKey(url);
             if (key.Length == 0)
                 return null;
-            foreach (TabPage page in tabs.TabPages)
+            foreach (BrowserTab tab in tabs.TabPages)
             {
-                BrowserTab tab = page as BrowserTab;
-                if (tab != null && Favorites.DeviceKey(tab.EffectiveUrl) == key)
+                if (Favorites.DeviceKey(tab.EffectiveUrl) == key)
                     return tab;
             }
             return null;
@@ -1295,6 +2558,7 @@ namespace IEViewer
                 return;
             }
             BrowserTab first = null;
+            BrowserTab[] full = null; // cells when the last free one was taken; later cameras stay in the tab bar
             foreach (KeyValuePair<string, string> fav in favs)
             {
                 string url = Setup.NormalizeAddress(fav.Value);
@@ -1308,7 +2572,11 @@ namespace IEViewer
                     cur = NewTab(url, true);
                 if (first == null)
                     first = cur;
+                if (full == null && tabs.IsFull)
+                    full = tabs.SnapshotCells();
             }
+            if (full != null)
+                tabs.RestoreCells(full);
             if (first != null)
                 tabs.SelectedTab = first;
         }
@@ -1346,6 +2614,7 @@ namespace IEViewer
             if (tab == null || string.IsNullOrEmpty(url))
                 return;
             tab.RequestedUrl = url;
+            UpdateOpenCameras();
             try
             {
                 tab.Browser.Navigate(url);
@@ -1425,17 +2694,26 @@ namespace IEViewer
             tab.Text = label.Length > 28 ? label.Substring(0, 27) + "\u2026" : label;
             if (tab == CurrentTab)
                 Text = label + " - " + Program.AppName;
+            UpdateOpenCameras();
         }
 
         void UpdateChrome()
         {
             BrowserTab tab = CurrentTab;
+            // Never overwrite an address the user is typing, unless they switched to another tab.
+            bool mayReplaceAddress = tab != addressTab || !txtAddress.Focused || !txtAddress.TextBox.Modified;
+            addressTab = tab;
             if (tab == null)
             {
+                // empty cell: an address typed now opens in it
                 Text = Program.AppName;
+                lblStatus.Text = "";
+                if (mayReplaceAddress)
+                    txtAddress.Text = "";
+                UpdateNavButtons();
                 return;
             }
-            if (!txtAddress.Focused)
+            if (mayReplaceAddress)
             {
                 Uri u = tab.Browser.Url;
                 txtAddress.Text = (u == null || u.ToString() == "about:blank") ? "" : u.ToString();
@@ -1501,6 +2779,7 @@ namespace IEViewer
             try
             {
                 Favorites.Add(name.Trim(), url);
+                cameraPanel.SetCameras(Favorites.Load());
             }
             catch (Exception ex)
             {
@@ -1563,6 +2842,8 @@ namespace IEViewer
                 toolStrip.Visible = false;
                 tabBar.Visible = false;
                 statusStrip.Visible = false;
+                cameraPanel.Visible = false;
+                tabs.ShowHeaders = false;
                 FormBorderStyle = FormBorderStyle.None;
                 if (WindowState == FormWindowState.Maximized)
                     WindowState = FormWindowState.Normal; // needed so Maximized covers the taskbar
@@ -1576,6 +2857,8 @@ namespace IEViewer
                 toolStrip.Visible = true;
                 tabBar.Visible = true;
                 statusStrip.Visible = true;
+                cameraPanel.Visible = cameraListWanted;
+                tabs.ShowHeaders = true;
                 fullScreen = false;
             }
             ResumeLayout();
@@ -1731,6 +3014,7 @@ namespace IEViewer
         public static readonly Color Toolbar = Color.FromArgb(246, 246, 246);
         public static readonly Color TabBar = Color.FromArgb(227, 227, 229);
         public static readonly Color TabHover = Color.FromArgb(214, 214, 217);
+        public static readonly Color TabOnScreen = Color.FromArgb(238, 238, 241);
         public static readonly Color TabActive = Color.FromArgb(251, 251, 251);
         public static readonly Color TabSeparator = Color.FromArgb(196, 196, 200);
         public static readonly Color Hairline = Color.FromArgb(206, 206, 209);
@@ -1746,6 +3030,13 @@ namespace IEViewer
         public static readonly Color Menu = Color.FromArgb(252, 252, 252);
         public static readonly Color MenuBorder = Color.FromArgb(198, 198, 202);
         public static readonly Color MenuSeparator = Color.FromArgb(225, 225, 228);
+
+        // several tabs on screen: page area, empty cells, title strips
+        public static readonly Color GridBack = Color.FromArgb(58, 63, 74);
+        public static readonly Color GridLine = Color.FromArgb(92, 98, 112);
+        public static readonly Color GridText = Color.FromArgb(170, 176, 190);
+        public static readonly Color GridHeader = Color.FromArgb(82, 88, 102);
+        public static readonly Color Online = Color.FromArgb(40, 167, 69);
 
         public static readonly ToolStripRenderer Renderer = new SafariRenderer();
 
@@ -1787,7 +3078,7 @@ namespace IEViewer
         }
     }
 
-    enum Glyph { Back, Forward, Reload, Home, Plus, Star, Menu, Close }
+    enum Glyph { Back, Forward, Reload, Home, Plus, Star, Menu, Close, Pencil, FullScreen, Camera, Maximize, Restore }
 
     // Line icons drawn with GDI+ (in a 16x16 design box), so they stay crisp without image files.
     static class Glyphs
@@ -1855,6 +3146,26 @@ namespace IEViewer
                     case Glyph.Close:
                         g.DrawLine(pen, 4.5f, 4.5f, 11.5f, 11.5f);
                         g.DrawLine(pen, 11.5f, 4.5f, 4.5f, 11.5f);
+                        break;
+                    case Glyph.Pencil:
+                        g.DrawPolygon(pen, new PointF[] { new PointF(2.5f, 13.5f), new PointF(3.4f, 10f), new PointF(11f, 2.4f), new PointF(13.6f, 5f), new PointF(6f, 12.6f) });
+                        break;
+                    case Glyph.FullScreen:
+                        g.DrawLines(pen, new PointF[] { new PointF(2.5f, 6f), new PointF(2.5f, 2.5f), new PointF(6f, 2.5f) });
+                        g.DrawLines(pen, new PointF[] { new PointF(10f, 2.5f), new PointF(13.5f, 2.5f), new PointF(13.5f, 6f) });
+                        g.DrawLines(pen, new PointF[] { new PointF(13.5f, 10f), new PointF(13.5f, 13.5f), new PointF(10f, 13.5f) });
+                        g.DrawLines(pen, new PointF[] { new PointF(6f, 13.5f), new PointF(2.5f, 13.5f), new PointF(2.5f, 10f) });
+                        break;
+                    case Glyph.Camera:
+                        g.DrawRectangle(pen, 1.8f, 4.5f, 8.4f, 7f);
+                        g.DrawPolygon(pen, new PointF[] { new PointF(10.2f, 7.4f), new PointF(14.2f, 5.2f), new PointF(14.2f, 10.8f), new PointF(10.2f, 8.6f) });
+                        break;
+                    case Glyph.Maximize:
+                        g.DrawRectangle(pen, 3f, 3f, 10f, 10f);
+                        break;
+                    case Glyph.Restore:
+                        g.DrawRectangle(pen, 2.5f, 6f, 7.5f, 7.5f);
+                        g.DrawLines(pen, new PointF[] { new PointF(6f, 3f), new PointF(13f, 3f), new PointF(13f, 10f) });
                         break;
                 }
             }
@@ -2104,26 +3415,9 @@ namespace IEViewer
         protected override void OnRenderStatusStripSizingGrip(ToolStripRenderEventArgs e) { }
     }
 
-    // TabControl without its own tab headers: it still owns the pages and the selection,
-    // the TabBar below draws the tabs.
-    class TablessTabControl : TabControl
-    {
-        const int TCM_ADJUSTRECT = 0x1328;
-
-        protected override void WndProc(ref Message m)
-        {
-            if (m.Msg == TCM_ADJUSTRECT && !DesignMode)
-            {
-                m.Result = (IntPtr)1; // page area = whole control
-                return;
-            }
-            base.WndProc(ref m);
-        }
-    }
-
     class TabBarEventArgs : EventArgs
     {
-        public TabPage Page;
+        public BrowserTab Page;
         public Point Location;
     }
 
@@ -2133,17 +3427,21 @@ namespace IEViewer
     {
         const int RowHeight = 32, PadX = 8, PadY = 4, MinTabWidth = 130, CloseSize = 18;
 
-        readonly TabControl tabs;
+        readonly TabGrid tabs;
         readonly ToolTip tip = new ToolTip();
         int hover = -1, pressedClose = -1;
+        BrowserTab pressedTab;
         bool hoverClose;
         string tipText;
+        int dropIndex = -1; // a dragged tab would be inserted before this tab
+
+        public DragSource Drag;
 
         public event EventHandler<TabBarEventArgs> CloseRequested;
         public event EventHandler<TabBarEventArgs> MenuRequested;
         public event EventHandler NewTabRequested;
 
-        public TabBar(TabControl tabs)
+        public TabBar(TabGrid tabs)
         {
             this.tabs = tabs;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
@@ -2153,9 +3451,9 @@ namespace IEViewer
             Font = new Font("Segoe UI", 9F);
             Height = DesiredHeight(1);
 
-            // The page collection is only up to date after these events, so the layout is redone later.
-            tabs.ControlAdded += delegate(object s, ControlEventArgs e) { e.Control.TextChanged += OnPageChanged; QueueSync(); };
-            tabs.ControlRemoved += delegate(object s, ControlEventArgs e) { e.Control.TextChanged -= OnPageChanged; QueueSync(); };
+            tabs.TabsChanged += delegate { SyncHeight(); };
+            tabs.ControlAdded += delegate(object s, ControlEventArgs e) { e.Control.TextChanged += OnPageChanged; };
+            tabs.ControlRemoved += delegate(object s, ControlEventArgs e) { e.Control.TextChanged -= OnPageChanged; };
             tabs.SelectedIndexChanged += delegate { Invalidate(); };
         }
 
@@ -2169,10 +3467,40 @@ namespace IEViewer
             Invalidate();
         }
 
-        void QueueSync()
+        public DragItem ItemForDrag(Point p)
         {
-            if (IsHandleCreated)
-                BeginInvoke(new Action(SyncHeight));
+            bool onClose;
+            int i = HitTest(p, out onClose);
+            if (i < 0 || onClose)
+                return null;
+            DragItem item = new DragItem();
+            item.Tab = tabs.TabPages[i];
+            item.Name = item.Tab.Text;
+            return item;
+        }
+
+        // Position between the tabs that is closest to this point (0 .. number of tabs).
+        public int InsertIndexAt(Point p)
+        {
+            int rows;
+            List<Rectangle> rs = ComputeRects(out rows);
+            int row = Math.Max(0, Math.Min(rows - 1, (p.Y - PadY) / RowHeight));
+            int index = 0;
+            for (int i = 0; i < rs.Count; i++)
+            {
+                int r = (rs[i].Y - PadY) / RowHeight;
+                if (r < row || (r == row && p.X > rs[i].X + rs[i].Width / 2))
+                    index = i + 1;
+            }
+            return index;
+        }
+
+        public void SetDropIndex(int index)
+        {
+            if (dropIndex == index)
+                return;
+            dropIndex = index;
+            Invalidate();
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -2276,6 +3604,10 @@ namespace IEViewer
                 {
                     Theme.FillRound(g, Theme.TabHover, body, 7f);
                 }
+                else if (tabs.IsMulti && tabs.CellOf(tabs.TabPages[i]) >= 0)
+                {
+                    Theme.FillRound(g, Theme.TabOnScreen, body, 7f); // visible in one of the cells
+                }
 
                 // thin divider to the next tab in the same row (hidden next to highlighted tabs)
                 if (i + 1 < rs.Count && rs[i + 1].Y == slot.Y && !selected && !hovered && i + 1 != sel && i + 1 != hover)
@@ -2299,6 +3631,14 @@ namespace IEViewer
                     : Rectangle.Inflate(body, -4, 0);
                 TextRenderer.DrawText(g, tabs.TabPages[i].Text, Font, text, selected ? Theme.Ink : Theme.InkSecondary, flags);
             }
+
+            if (dropIndex >= 0 && rs.Count > 0)
+            {
+                Rectangle near = rs[Math.Min(dropIndex, rs.Count - 1)];
+                int x = dropIndex < rs.Count ? near.X : near.Right;
+                using (SolidBrush b = new SolidBrush(Theme.Accent))
+                    g.FillRectangle(b, Math.Max(0, x - 1), near.Y + 2, 3, near.Height - 4);
+            }
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -2315,7 +3655,7 @@ namespace IEViewer
             string t = null;
             if (i >= 0)
             {
-                TabPage page = tabs.TabPages[i];
+                BrowserTab page = tabs.TabPages[i];
                 t = onClose ? "ปิดแท็บ (Ctrl+W)" : (string.IsNullOrEmpty(page.ToolTipText) ? page.Text : page.ToolTipText);
             }
             if (t != tipText)
@@ -2340,6 +3680,7 @@ namespace IEViewer
         {
             base.OnMouseDown(e);
             pressedClose = -1;
+            pressedTab = null;
             if (e.Button != MouseButtons.Left)
                 return;
             bool onClose;
@@ -2348,8 +3689,8 @@ namespace IEViewer
                 return;
             if (onClose)
                 pressedClose = i;
-            else if (tabs.SelectedIndex != i)
-                tabs.SelectedIndex = i;
+            else
+                pressedTab = tabs.TabPages[i]; // selected on release, so a tab can be dragged without switching to it
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
@@ -2359,7 +3700,7 @@ namespace IEViewer
             int i = HitTest(e.Location, out onClose);
             int pressed = pressedClose;
             pressedClose = -1;
-            if (i < 0)
+            if (i < 0 || (Drag != null && Drag.WasDrag))
                 return;
             TabBarEventArgs args = new TabBarEventArgs();
             args.Page = tabs.TabPages[i];
@@ -2369,6 +3710,10 @@ namespace IEViewer
                 hover = -1;
                 if (CloseRequested != null)
                     CloseRequested(this, args);
+            }
+            else if (e.Button == MouseButtons.Left && args.Page == pressedTab)
+            {
+                tabs.SelectedTab = args.Page;
             }
             else if (e.Button == MouseButtons.Right)
             {
